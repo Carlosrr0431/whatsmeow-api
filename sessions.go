@@ -38,12 +38,12 @@ type SessionRegistry struct {
 }
 
 type SessionStatusInfo struct {
-	AgentCode   string `json:"agent_code"`
-	Status      string `json:"status"`
-	Phone       string `json:"phone"`
-	HasSession  bool   `json:"has_session"`
-	WebhookURL  string `json:"webhook_url,omitempty"`
-	Connected   bool   `json:"connected"`
+	AgentCode  string `json:"agent_code"`
+	Status     string `json:"status"`
+	Phone      string `json:"phone"`
+	HasSession bool   `json:"has_session"`
+	WebhookURL string `json:"webhook_url,omitempty"`
+	Connected  bool   `json:"connected"`
 }
 
 type AgentSession struct {
@@ -54,14 +54,22 @@ type AgentSession struct {
 	container *sqlstore.Container
 	client    *whatsmeow.Client
 	qrCode    string
+	qrGen     uint64
 	// Llave de un solo uso. No se guarda en disco ni en Supabase.
 	passkeyCode  string
 	passkeySkip  bool
 	passkeyReady bool
-	connected bool
-	messages  []MessageEvent
-	rawMedia  map[string]*waE2E.Message
-	rawOrder  []string
+	// Código de vinculación por teléfono. Solo en memoria: muere con el socket (~160s).
+	pairCode    string
+	pairPhone   string
+	pairExpires time.Time
+	pairing     bool
+	pairBusy    bool
+	pairMu      sync.Mutex
+	connected   bool
+	messages    []MessageEvent
+	rawMedia    map[string]*waE2E.Message
+	rawOrder    []string
 	// pollOptions: message_id del PollCreation → textos de opciones (para DecryptPollVote)
 	pollOptions        map[string][]string
 	pollOrder          []string
@@ -624,6 +632,18 @@ func (s *AgentSession) dispatchWebhook(event string, data interface{}) {
 	}()
 }
 
+func (s *AgentSession) bindEvents(client *whatsmeow.Client) {
+	client.AddEventHandler(func(evt interface{}) {
+		s.mu.RLock()
+		current := s.client
+		s.mu.RUnlock()
+		if current != client {
+			return
+		}
+		s.eventHandler(evt)
+	})
+}
+
 func (s *AgentSession) eventHandler(evt interface{}) {
 	switch v := evt.(type) {
 	case *events.Message:
@@ -708,12 +728,30 @@ func (s *AgentSession) eventHandler(evt interface{}) {
 	case *events.PairPasskeyError:
 		fmt.Printf("✗ [%s] passkey: %v\n", s.AgentCode, v.Error)
 
+	case *events.PairError:
+		s.mu.Lock()
+		s.qrCode = ""
+		s.clearPairLocked()
+		s.mu.Unlock()
+		fmt.Printf("✗ [%s] pair error: %v\n", s.AgentCode, v.Error)
+		if s.manager == nil || !s.manager.IsDraining() {
+			msg := "pair_error"
+			if v.Error != nil {
+				msg = v.Error.Error()
+			}
+			s.dispatchWebhook("session.status", map[string]string{
+				"status": "pair_error",
+				"error":  msg,
+			})
+		}
+
 	case *events.PairSuccess:
 		// Pairing nuevo: Store.ID ya existe. No toca sesiones ajenas.
 		s.mu.Lock()
 		s.qrCode = ""
 		s.passkeyCode = ""
 		s.passkeyReady = false
+		s.clearPairLocked()
 		phone := v.ID.User
 		if s.isLoggedInLocked() {
 			s.connected = true
@@ -745,6 +783,7 @@ func (s *AgentSession) eventHandler(evt interface{}) {
 		s.nextReconnectAt = time.Time{}
 		s.client = nil
 		s.qrCode = ""
+		s.clearPairLocked()
 		s.mu.Unlock()
 		fmt.Printf("✗ [%s] WhatsApp logged out (sin auto-reconnect)\n", s.AgentCode)
 		if s.manager == nil || !s.manager.IsDraining() {
@@ -861,6 +900,7 @@ func (s *AgentSession) handleConnected() {
 	s.lastConnectedAt = time.Now()
 	s.resetReconnectStateLocked()
 	s.qrCode = ""
+	s.clearPairLocked()
 	phone := s.client.Store.ID.User
 	if s.client != nil {
 		s.client.AutoReconnectErrors = 0
@@ -1007,7 +1047,7 @@ func (s *AgentSession) connectExisting() error {
 
 	client := whatsmeow.NewClient(deviceStore, clientLog)
 	configureWhatsAppClient(client)
-	client.AddEventHandler(s.eventHandler)
+	s.bindEvents(client)
 	s.client = client
 	s.mu.Unlock()
 
@@ -1021,6 +1061,10 @@ func (s *AgentSession) connectExisting() error {
 }
 
 func (s *AgentSession) Connect() (needsQR bool, err error) {
+	return s.connect(false)
+}
+
+func (s *AgentSession) connect(fromPair bool) (needsQR bool, err error) {
 	s.mu.Lock()
 	if s.isLiveLocked() {
 		s.connected = true
@@ -1037,6 +1081,20 @@ func (s *AgentSession) Connect() (needsQR bool, err error) {
 		return false, s.connectExisting()
 	}
 
+	// /pair en curso, o código todavía vigente: no recrear el socket.
+	codeLive := s.pairCode != "" && time.Now().Before(s.pairExpires)
+	if !fromPair && s.client != nil && s.client.IsConnected() && (s.pairBusy || codeLive) {
+		s.mu.Unlock()
+		return true, nil
+	}
+	if fromPair && codeLive && s.client != nil && s.client.IsConnected() {
+		s.mu.Unlock()
+		return true, nil
+	}
+
+	// El socket viejo puede emitir timeout después del reemplazo. Esa generación se ignora.
+	s.qrGen++
+	qrGen := s.qrGen
 	if s.client != nil {
 		s.client.Disconnect()
 		s.client = nil
@@ -1052,7 +1110,7 @@ func (s *AgentSession) Connect() (needsQR bool, err error) {
 	clientLog := newClientLogger(s.AgentCode)
 	client := whatsmeow.NewClient(deviceStore, clientLog)
 	configureWhatsAppClient(client)
-	client.AddEventHandler(s.eventHandler)
+	s.bindEvents(client)
 	s.client = client
 
 	if client.Store.ID == nil {
@@ -1062,20 +1120,32 @@ func (s *AgentSession) Connect() (needsQR bool, err error) {
 			s.mu.Unlock()
 			return false, err
 		}
+		s.pairCode = ""
+		s.pairPhone = ""
+		// 60s del primer QR + 20s × 5. Después whatsmeow cierra el socket.
+		s.pairExpires = time.Now().Add(pairSocketLifetime)
 
 		go func() {
 			for evt := range qrChan {
 				qrPayload := ""
 				s.mu.Lock()
+				if qrGen != s.qrGen {
+					s.mu.Unlock()
+					continue
+				}
 				if evt.Event == "code" {
 					s.qrCode = evt.Code
 					qrPayload = evt.Code
 				} else {
 					s.qrCode = ""
+					if qrEventEndsPairing(evt.Event) {
+						s.clearPairLocked()
+					}
 				}
+				pairing := s.pairing
 				s.mu.Unlock()
-				// Notifica al CRM vía webhook (sin polling de /api/session/qr)
-				if qrPayload != "" {
+				// Durante la vinculación por teléfono el QR se ignora: no abrir el modal del CRM.
+				if qrPayload != "" && !pairing {
 					s.dispatchWebhook("session.status", map[string]string{
 						"status":  "need_scan",
 						"qr_code": qrPayload,
@@ -1095,12 +1165,209 @@ func (s *AgentSession) Connect() (needsQR bool, err error) {
 var (
 	errPasskeyYaEmparejada = errors.New("sesión ya emparejada")
 	errPasskeySinSocket    = errors.New("socket de emparejamiento no está listo")
+	errPairYaVinculada     = errors.New("sesión ya vinculada")
+	errPairSinSocket       = errors.New("socket de vinculación no está listo")
 )
+
+// Primer QR dura 60s y los cinco siguientes 20s. Ahí whatsmeow cierra el websocket.
+const pairSocketLifetime = 160 * time.Second
+
+func (s *AgentSession) clearPairLocked() {
+	s.pairCode = ""
+	s.pairPhone = ""
+	s.pairExpires = time.Time{}
+	s.pairing = false
+}
+
+func qrEventEndsPairing(event string) bool {
+	switch event {
+	case "timeout", "success", "error":
+		return true
+	default:
+		return strings.HasPrefix(event, "err-")
+	}
+}
 
 func (s *AgentSession) GetQR() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.qrCode
+}
+
+func digitsOnly(phone string) string {
+	var b strings.Builder
+	b.Grow(len(phone))
+	for _, r := range phone {
+		if r >= '0' && r <= '9' {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// WhatsApp responde 400 si el nombre no es "Navegador (Sistema)" de una lista corta.
+var pairBrowserType = map[string]whatsmeow.PairClientType{
+	"Chrome":  whatsmeow.PairClientChrome,
+	"Edge":    whatsmeow.PairClientEdge,
+	"Firefox": whatsmeow.PairClientFirefox,
+	"Opera":   whatsmeow.PairClientOpera,
+	"Safari":  whatsmeow.PairClientSafari,
+}
+
+var pairOSOK = map[string]bool{
+	"Windows": true,
+	"Mac OS":  true,
+	"Linux":   true,
+}
+
+func splitPairDisplayName(name string) (browser, osName string, ok bool) {
+	open := strings.IndexByte(name, '(')
+	if open <= 1 || !strings.HasSuffix(name, ")") {
+		return "", "", false
+	}
+	browser = strings.TrimSpace(name[:open])
+	osName = strings.TrimSpace(name[open+1 : len(name)-1])
+	if browser == "" || osName == "" {
+		return "", "", false
+	}
+	return browser, osName, true
+}
+
+func pairDisplayName(name string) string {
+	name = strings.TrimSpace(name)
+	browser, osName, ok := splitPairDisplayName(name)
+	if !ok || pairBrowserType[browser] == "" || !pairOSOK[osName] {
+		return "Chrome (Linux)"
+	}
+	return browser + " (" + osName + ")"
+}
+
+func pairClientType(name string) whatsmeow.PairClientType {
+	browser, _, ok := splitPairDisplayName(name)
+	if !ok {
+		return whatsmeow.PairClientChrome
+	}
+	if t, found := pairBrowserType[browser]; found {
+		return t
+	}
+	return whatsmeow.PairClientChrome
+}
+
+// RequestPairCode devuelve el código de 8 dígitos para vincular sin QR.
+// El teléfono va con código de país, sin +. El nombre que ve el celular es "Chrome (Linux)":
+// WhatsApp rechaza cualquier texto que no sea Navegador (Sistema).
+func (s *AgentSession) RequestPairCode(ctx context.Context, phone, displayName string) (code, normalized string, expiresIn int, err error) {
+	s.pairMu.Lock()
+	defer s.pairMu.Unlock()
+
+	normalized = digitsOnly(phone)
+	if len(normalized) <= 6 {
+		return "", normalized, 0, whatsmeow.ErrPhoneNumberTooShort
+	}
+	if strings.HasPrefix(normalized, "0") {
+		return "", normalized, 0, whatsmeow.ErrPhoneNumberIsNotInternational
+	}
+	displayName = pairDisplayName(displayName)
+
+	if err = s.rejectIfAlreadyLinked(ctx); err != nil {
+		return "", normalized, 0, err
+	}
+
+	s.mu.Lock()
+	s.pairing = true
+	s.pairBusy = true
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.pairBusy = false
+		s.mu.Unlock()
+	}()
+
+	if _, err = s.connect(true); err != nil {
+		s.mu.Lock()
+		s.pairing = false
+		s.mu.Unlock()
+		return "", normalized, 0, err
+	}
+
+	client, err := s.waitPairSocket(ctx)
+	if err != nil {
+		s.mu.Lock()
+		s.pairing = false
+		s.mu.Unlock()
+		return "", normalized, 0, err
+	}
+
+	code, err = client.PairPhone(ctx, normalized, true, pairClientType(displayName), displayName)
+	if err != nil {
+		s.mu.Lock()
+		s.pairing = false
+		s.mu.Unlock()
+		return "", normalized, 0, err
+	}
+
+	s.mu.Lock()
+	s.pairCode = code
+	s.pairPhone = normalized
+	if s.pairExpires.IsZero() || !time.Now().Before(s.pairExpires) {
+		s.pairExpires = time.Now().Add(pairSocketLifetime)
+	}
+	expiresIn = int(time.Until(s.pairExpires).Seconds())
+	s.mu.Unlock()
+	if expiresIn < 1 {
+		expiresIn = 1
+	}
+	return code, normalized, expiresIn, nil
+}
+
+func (s *AgentSession) rejectIfAlreadyLinked(ctx context.Context) error {
+	s.mu.RLock()
+	client := s.client
+	loggedIn := s.isLoggedInLocked()
+	container := s.container
+	s.mu.RUnlock()
+	if loggedIn || (client != nil && client.Store != nil && client.Store.ID != nil) {
+		return errPairYaVinculada
+	}
+	if client != nil || container == nil {
+		return nil
+	}
+	device, err := container.GetFirstDevice(ctx)
+	if err != nil {
+		return err
+	}
+	if device != nil && device.ID != nil {
+		return errPairYaVinculada
+	}
+	return nil
+}
+
+func (s *AgentSession) waitPairSocket(ctx context.Context) (*whatsmeow.Client, error) {
+	deadline := time.Now().Add(12 * time.Second)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	for {
+		s.mu.RLock()
+		client := s.client
+		qr := s.qrCode
+		loggedIn := s.isLoggedInLocked()
+		s.mu.RUnlock()
+		if loggedIn {
+			return nil, errPairYaVinculada
+		}
+		if client != nil && client.IsConnected() && qr != "" {
+			return client, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, errPairSinSocket
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
 }
 
 // RequestPasskeyOptions pide un challenge nuevo. No llama a Connect y no toca
@@ -1165,6 +1432,7 @@ func (s *AgentSession) Disconnect() {
 	s.client = nil
 	s.connected = false
 	s.qrCode = ""
+	s.clearPairLocked()
 }
 
 func (s *AgentSession) Logout(ctx context.Context) error {
@@ -1179,6 +1447,7 @@ func (s *AgentSession) Logout(ctx context.Context) error {
 	s.reconnectAttempt = 0
 	s.nextReconnectAt = time.Time{}
 	s.qrCode = ""
+	s.clearPairLocked()
 	s.mu.Unlock()
 
 	if client != nil {
