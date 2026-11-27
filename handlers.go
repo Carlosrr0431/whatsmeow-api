@@ -193,15 +193,102 @@ func (app *App) handleConnect(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: msg, Data: data})
 }
 
+func (app *App) handlePair(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, APIResponse{Success: false, Message: "POST required"})
+		return
+	}
+	var req struct {
+		AgentCode     string `json:"agent_code"`
+		WebhookURL    string `json:"webhook_url"`
+		WebhookSecret string `json:"webhook_secret"`
+		Phone         string `json:"phone"`
+		DisplayName   string `json:"display_name"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	if req.AgentCode == "" {
+		req.AgentCode = agentCodeFromQuery(r)
+	}
+	if req.AgentCode == "" {
+		writeJSON(w, http.StatusBadRequest, APIResponse{Success: false, Message: "agent_code is required"})
+		return
+	}
+	if strings.TrimSpace(req.Phone) == "" {
+		writeJSON(w, http.StatusBadRequest, APIResponse{Success: false, Message: "phone is required"})
+		return
+	}
+
+	if _, err := app.manager.EnsureSession(req.AgentCode, req.WebhookURL, req.WebhookSecret); err != nil {
+		writeJSON(w, http.StatusInternalServerError, APIResponse{Success: false, Message: err.Error()})
+		return
+	}
+	s, ok := app.manager.GetSession(req.AgentCode)
+	if !ok {
+		writeJSON(w, http.StatusInternalServerError, APIResponse{Success: false, Message: "Failed to init session"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	defer cancel()
+	code, phone, expiresIn, err := s.RequestPairCode(ctx, req.Phone, req.DisplayName)
+	if err != nil {
+		status, msg := pairHTTPError(err)
+		fmt.Printf("✗ [%s] pair phone: %v\n", req.AgentCode, err)
+		writeJSON(w, status, APIResponse{Success: false, Message: msg, Data: map[string]interface{}{
+			"agent_code": req.AgentCode,
+		}})
+		return
+	}
+	display := pairDisplayName(req.DisplayName)
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Message: "Ingresá el código en WhatsApp: Dispositivos vinculados → Vincular un dispositivo → Vincular con número de teléfono. En el teléfono figura como " + display + ".",
+		Data: map[string]interface{}{
+			"pairing_code": code,
+			"phone":        phone,
+			"expires_in":   expiresIn,
+			"display_name": display,
+			"agent_code":   req.AgentCode,
+		},
+	})
+}
+
+func pairHTTPError(err error) (int, string) {
+	switch {
+	case errors.Is(err, errPairYaVinculada):
+		return http.StatusConflict, "La sesión ya está vinculada. Desvinculá antes de pedir un código."
+	case errors.Is(err, whatsmeow.ErrPhoneNumberTooShort):
+		return http.StatusBadRequest, "El teléfono es demasiado corto."
+	case errors.Is(err, whatsmeow.ErrPhoneNumberIsNotInternational):
+		return http.StatusBadRequest, "El teléfono tiene que ir con código de país, sin 0 inicial."
+	case errors.Is(err, errPairSinSocket):
+		return http.StatusServiceUnavailable, "WhatsApp no llegó a abrir el canal de vinculación. Reintentá."
+	case errors.Is(err, context.DeadlineExceeded):
+		return http.StatusGatewayTimeout, "WhatsApp no respondió a tiempo. Reintentá."
+	default:
+		return http.StatusBadGateway, "No se pudo generar el código: " + err.Error()
+	}
+}
+
 func (app *App) handlePasskeyOptions(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, APIResponse{Success: false, Message: "POST required"})
 		return
 	}
-	code, s, ok := app.passkeySession(w, r)
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<16))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, APIResponse{Success: false, Message: "Body inválido"})
+		return
+	}
+	code, s, ok := app.passkeySessionFromBody(w, r, body)
 	if !ok {
 		return
 	}
+	var optsReq struct {
+		Force bool `json:"force"`
+	}
+	_ = json.Unmarshal(body, &optsReq)
+
 	if s.StatusInfo().HasSession {
 		writeJSON(w, http.StatusConflict, APIResponse{
 			Success: false,
@@ -212,7 +299,7 @@ func (app *App) handlePasskeyOptions(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
-	pub, err := s.RequestPasskeyOptions(ctx)
+	pub, fromEvent, err := s.RequestPasskeyOptions(ctx, optsReq.Force)
 	if errors.Is(err, errPasskeyYaEmparejada) {
 		writeJSON(w, http.StatusConflict, APIResponse{
 			Success: false,
@@ -234,6 +321,7 @@ func (app *App) handlePasskeyOptions(w http.ResponseWriter, r *http.Request) {
 		Success: true,
 		Data: map[string]interface{}{
 			"passkey":    true,
+			"from_event": fromEvent,
 			"agent_code": code,
 			"publicKey":  pub,
 		},
@@ -288,9 +376,17 @@ func (app *App) handlePasskeyResponse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	passkeyCode, skip, ready := s.WaitPasskeyOutcome(8 * time.Second)
-	data := map[string]interface{}{"agent_code": code, "accepted": true}
+	statusInfo := s.StatusInfo()
+	data := map[string]interface{}{
+		"agent_code": code,
+		"accepted":   true,
+		"connected":  statusInfo.Connected,
+	}
 	msg := "Firma enviada. Si no vincula en un momento, pedí otra llave."
-	if ready && passkeyCode != "" && !skip {
+	if statusInfo.Connected {
+		data["status"] = "connected"
+		msg = "¡WhatsApp conectado!"
+	} else if ready && passkeyCode != "" && !skip {
 		data["code"] = passkeyCode
 		data["skip_handoff"] = false
 		msg = "Confirmá en el teléfono el código " + passkeyCode

@@ -165,6 +165,7 @@ func main() {
 					"/api/status?agent_code=AGENT",
 					"/api/session/connect",
 					"/api/session/qr?agent_code=AGENT",
+					"/api/session/pair",
 					"/api/session/passkey/options",
 					"/api/session/passkey/response",
 					"/api/messages/send",
@@ -184,6 +185,7 @@ func main() {
 	mux.HandleFunc("/api/status", app.handleStatus)
 	mux.HandleFunc("/api/session/connect", app.handleConnect)
 	mux.HandleFunc("/api/session/qr", app.handleGetQR)
+	mux.HandleFunc("/api/session/pair", app.handlePair)
 	mux.HandleFunc("/api/session/passkey/options", app.handlePasskeyOptions)
 	mux.HandleFunc("/api/session/passkey/response", app.handlePasskeyResponse)
 	mux.HandleFunc("/api/session/disconnect", app.handleDisconnect)
