@@ -1168,15 +1168,32 @@ func (s *AgentSession) Disconnect() {
 }
 
 func (s *AgentSession) Logout(ctx context.Context) error {
+	s.cancelDisconnectNotify()
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.client == nil {
-		return fmt.Errorf("not connected")
-	}
-	err := s.client.Logout(ctx)
+	client := s.client
+	container := s.container
 	s.client = nil
 	s.connected = false
-	return err
+	s.loggedOut = true
+	s.reconnecting = false
+	s.reconnectAttempt = 0
+	s.nextReconnectAt = time.Time{}
+	s.qrCode = ""
+	s.mu.Unlock()
+
+	if client != nil {
+		_ = client.Logout(ctx)
+		client.Disconnect()
+	}
+	// El número bloqueado a veces no responde el logout. Igual se borra el aparato
+	// guardado para que el próximo Connect pida un QR nuevo.
+	if container != nil {
+		device, err := container.GetFirstDevice(ctx)
+		if err == nil && device != nil && device.ID != nil {
+			_ = device.Delete(ctx)
+		}
+	}
+	return nil
 }
 
 func (s *AgentSession) Client() (*whatsmeow.Client, bool) {
