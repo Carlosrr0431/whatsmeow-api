@@ -729,6 +729,9 @@ func (s *AgentSession) eventHandler(evt interface{}) {
 			s.dispatchWebhook("session.status", payload)
 		}
 
+	case *events.HistorySync:
+		s.handleHistorySync(v)
+
 	case *events.Disconnected:
 		s.handleDisconnected()
 
@@ -783,6 +786,92 @@ func (s *AgentSession) handleStreamReplaced() {
 	s.mu.Unlock()
 	fmt.Printf("[SESSIONS] %s StreamReplaced: otra conexión tomó el socket. Reintento en %s (sin logout).\n",
 		s.AgentCode, streamReplacedBackoff)
+}
+
+func (s *AgentSession) handleHistorySync(v *events.HistorySync) {
+	if v == nil || v.Data == nil || historySyncDays <= 0 {
+		return
+	}
+	s.mu.RLock()
+	client := s.client
+	s.mu.RUnlock()
+	if client == nil {
+		return
+	}
+	convs := v.Data.GetConversations()
+	if len(convs) == 0 {
+		return
+	}
+	cutoff := time.Now().AddDate(0, 0, -historySyncDays).Unix()
+	var recovered []MessageEvent
+	for _, conv := range convs {
+		if conv == nil {
+			continue
+		}
+		chatJID, err := types.ParseJID(conv.GetID())
+		if err != nil {
+			continue
+		}
+		if chatJID.Server != types.DefaultUserServer && chatJID.Server != types.HiddenUserServer {
+			continue
+		}
+		for _, hmsg := range conv.GetMessages() {
+			if hmsg == nil {
+				continue
+			}
+			webMsg := hmsg.GetMessage()
+			if webMsg == nil {
+				continue
+			}
+			ts := int64(webMsg.GetMessageTimestamp())
+			if ts < cutoff {
+				continue
+			}
+			parsed, err := client.ParseWebMessage(chatJID, webMsg)
+			if err != nil || parsed == nil || parsed.Message == nil {
+				continue
+			}
+			if !shouldProcessChat(parsed.Info) {
+				continue
+			}
+			if parsed.Message.GetProtocolMessage() != nil ||
+				parsed.Message.GetReactionMessage() != nil ||
+				parsed.Message.GetEncReactionMessage() != nil ||
+				parsed.Message.GetSenderKeyDistributionMessage() != nil ||
+				parsed.Message.GetPollUpdateMessage() != nil {
+				continue
+			}
+			msg := s.messageFromEvent(parsed.Info, parsed.Message)
+			if msg.ID == "" {
+				continue
+			}
+			msg.IsHistorySync = true
+			recovered = append(recovered, msg)
+			if len(recovered) >= 500 {
+				break
+			}
+		}
+		if len(recovered) >= 500 {
+			break
+		}
+	}
+	if len(recovered) == 0 {
+		return
+	}
+	sort.Slice(recovered, func(i, j int) bool {
+		return recovered[i].Timestamp < recovered[j].Timestamp
+	})
+	fmt.Printf("[HISTORY_SYNC][%s] procesando %d mensajes de los últimos %d días\n", s.AgentCode, len(recovered), historySyncDays)
+	go func(items []MessageEvent) {
+		for _, msg := range items {
+			if s.manager != nil && s.manager.IsDraining() {
+				return
+			}
+			s.appendMessage(msg)
+			s.dispatchWebhook("messages.upsert", msg)
+			time.Sleep(150 * time.Millisecond)
+		}
+	}(recovered)
 }
 
 func (s *AgentSession) handleDisconnected() {

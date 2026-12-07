@@ -11,6 +11,7 @@ import (
 var (
 	maxMsgHistLimit        int
 	maxRawMediaLimit       int
+	historySyncDays        int
 	skipGroupsAndBroadcast bool
 	verboseLogs            bool
 	clientLogLevel         string
@@ -32,8 +33,9 @@ var (
 )
 
 func initRuntimeConfig() {
-	maxMsgHistLimit = envInt("MAX_MSG_HISTORY", 100)
+	maxMsgHistLimit = envInt("MAX_MSG_HISTORY", 300)
 	maxRawMediaLimit = envInt("MAX_RAW_MEDIA_CACHE", 120)
+	historySyncDays = envInt("HISTORY_SYNC_DAYS", 7)
 	skipGroupsAndBroadcast = envBool("SKIP_GROUPS", true)
 	verboseLogs = envBool("VERBOSE_LOGS", false)
 	sqliteBusyTimeoutMS = envInt("SQLITE_BUSY_TIMEOUT_MS", 15000)

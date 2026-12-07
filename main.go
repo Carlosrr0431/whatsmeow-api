@@ -49,6 +49,7 @@ type MessageEvent struct {
 	Latitude           float64 `json:"latitude,omitempty"`
 	Longitude          float64 `json:"longitude,omitempty"`
 	Address            string  `json:"address,omitempty"`
+	IsHistorySync      bool    `json:"is_history_sync,omitempty"`
 }
 
 type APIResponse struct {
