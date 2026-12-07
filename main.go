@@ -170,7 +170,9 @@ func main() {
 					"/api/messages/send",
 					"/api/messages/send-image",
 					"/api/messages/send-media",
+					"/api/messages/sync-history",
 					"/api/webhook/config",
+					"/api/webhook/outbox",
 					"/v2/message/sendButtons/{instance}",
 					"/v2/message/sendList/{instance}",
 					"/v2/message/sendPoll/{instance}",
@@ -191,6 +193,7 @@ func main() {
 	mux.HandleFunc("/api/messages/send-media", app.handleSendMedia)
 	mux.HandleFunc("/api/messages/send-group", app.handleSendGroupMessage)
 	mux.HandleFunc("/api/messages/history", app.handleGetMessages)
+	mux.HandleFunc("/api/messages/sync-history", app.handleSyncHistory)
 	mux.HandleFunc("/api/messages/media/", app.handleDownloadMedia)
 	mux.HandleFunc("/api/messages/revoke", app.handleRevokeMessage)
 	mux.HandleFunc("/api/messages/edit", app.handleEditMessage)
@@ -204,6 +207,8 @@ func main() {
 	mux.HandleFunc("/api/profile-pic", app.handleGetProfilePic)
 	mux.HandleFunc("/api/pn-from-lid/", app.handlePNFromLID)
 	mux.HandleFunc("/api/webhook/config", app.handleWebhookConfig)
+	mux.HandleFunc("/api/webhook/outbox", app.handleOutboxStatus)
+	mux.HandleFunc("/api/webhook/outbox/flush", app.handleOutboxFlush)
 
 	handler := corsMiddleware(authMiddleware(mux))
 

@@ -19,6 +19,7 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -93,6 +94,7 @@ type SessionManager struct {
 	defaultSecret string
 	registry      *SessionRegistry
 	sessions      map[string]*AgentSession
+	eventsStore   *EventsStore
 	draining      bool
 	mu            sync.RWMutex
 	httpClient    *http.Client
@@ -100,8 +102,8 @@ type SessionManager struct {
 
 func NewSessionManager(dataDir, defaultSecret string) (*SessionManager, error) {
 	initRuntimeConfig()
-	fmt.Printf("[CONFIG] max_msg_history=%d max_raw_media=%d skip_groups=%v client_log=%s sqlite_busy_ms=%d connect_stagger_sec=%d connect_delay_sec=%d reconnect_watch_sec=%d shutdown_wait_sec=%d status_debounce_sec=%d send_delay=%d-%dms jitter=%dms webhook_retry=%d/%dms\n",
-		maxMsgHistLimit, maxRawMediaLimit, skipGroupsAndBroadcast, clientLogLevel, sqliteBusyTimeoutMS, autoConnectStaggerSec, autoConnectDelaySec, reconnectWatchSec, shutdownWaitSec, sessionStatusDebounceSec,
+	fmt.Printf("[CONFIG] max_msg_history=%d max_raw_media=%d history_sync_days=%d archive_days=%d outbox_hours=%d skip_groups=%v client_log=%s sqlite_busy_ms=%d connect_stagger_sec=%d connect_delay_sec=%d reconnect_watch_sec=%d shutdown_wait_sec=%d status_debounce_sec=%d send_delay=%d-%dms jitter=%dms webhook_retry=%d/%dms\n",
+		maxMsgHistLimit, maxRawMediaLimit, historySyncDays, messageArchiveDays, outboxRetentionHours, skipGroupsAndBroadcast, clientLogLevel, sqliteBusyTimeoutMS, autoConnectStaggerSec, autoConnectDelaySec, reconnectWatchSec, shutdownWaitSec, sessionStatusDebounceSec,
 		sendMinDelayMs, sendMaxDelayMs, sendJitterMs, webhookRetryMax, webhookRetryDelayMs)
 
 	if dataDir == "" {
@@ -119,6 +121,12 @@ func NewSessionManager(dataDir, defaultSecret string) (*SessionManager, error) {
 		registry:      &SessionRegistry{Agents: map[string]*AgentRegistryEntry{}},
 		sessions:      map[string]*AgentSession{},
 		httpClient:    &http.Client{Timeout: 15 * time.Second},
+	}
+
+	if store, err := NewEventsStore(dataDir, sm); err != nil {
+		fmt.Printf("[EVENTS-STORE] Warning initializing SQLite store: %v\n", err)
+	} else {
+		sm.eventsStore = store
 	}
 
 	if err := sm.loadRegistry(); err != nil {
@@ -284,6 +292,11 @@ func (sm *SessionManager) initSession(agentCode, webhookURL, webhookSecret strin
 	}
 	s.loadPollOptionsFromDisk()
 	s.loadJIDCacheFromDisk()
+	if sm.eventsStore != nil && maxMsgHistLimit > 0 {
+		if archived, err := sm.eventsStore.GetArchivedMessages(agentCode, 0, maxMsgHistLimit); err == nil && len(archived) > 0 {
+			s.messages = archived
+		}
+	}
 	sm.sessions[agentCode] = s
 	return s, nil
 }
@@ -396,6 +409,9 @@ func (sm *SessionManager) DisconnectAll() {
 		}
 		fmt.Printf("[SESSIONS] Disconnecting %s...\n", code)
 		s.Disconnect()
+	}
+	if sm.eventsStore != nil {
+		sm.eventsStore.Close()
 	}
 	fmt.Println("[SESSIONS] All WhatsApp clients disconnected")
 }
@@ -589,6 +605,11 @@ func (s *AgentSession) dispatchWebhook(event string, data interface{}) {
 					continue
 				}
 				fmt.Printf("[WEBHOOK] %s %s → error: %v\n", agentCode, event, err)
+				if shouldPersistFailedWebhook(event) && s.manager != nil && s.manager.eventsStore != nil {
+					if qErr := s.manager.eventsStore.EnqueueWebhook(agentCode, event, url, secret, payload, err.Error()); qErr == nil {
+						fmt.Printf("[WEBHOOK-OUTBOX] %s %s encolado en SQLite para reintento\n", agentCode, event)
+					}
+				}
 				return
 			}
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
@@ -599,7 +620,13 @@ func (s *AgentSession) dispatchWebhook(event string, data interface{}) {
 				continue
 			}
 			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-				fmt.Printf("[WEBHOOK] %s %s → %s: HTTP %d %s\n", agentCode, event, url, resp.StatusCode, strings.TrimSpace(string(body)))
+				errMsg := fmt.Sprintf("HTTP %d %s", resp.StatusCode, strings.TrimSpace(string(body)))
+				fmt.Printf("[WEBHOOK] %s %s → %s: %s\n", agentCode, event, url, errMsg)
+				if shouldPersistFailedWebhook(event) && !isPermanentWebhookHTTPStatus(resp.StatusCode, 1) && s.manager != nil && s.manager.eventsStore != nil {
+					if qErr := s.manager.eventsStore.EnqueueWebhook(agentCode, event, url, secret, payload, errMsg); qErr == nil {
+						fmt.Printf("[WEBHOOK-OUTBOX] %s %s encolado en SQLite para reintento (%d)\n", agentCode, event, resp.StatusCode)
+					}
+				}
 				return
 			}
 			if event == "messages.upsert" {
@@ -789,7 +816,11 @@ func (s *AgentSession) handleStreamReplaced() {
 }
 
 func (s *AgentSession) handleHistorySync(v *events.HistorySync) {
-	if v == nil || v.Data == nil || historySyncDays <= 0 {
+	if v == nil || v.Data == nil {
+		return
+	}
+	isOnDemand := v.Data.GetSyncType() == waHistorySync.HistorySync_ON_DEMAND
+	if !isOnDemand && historySyncDays <= 0 {
 		return
 	}
 	s.mu.RLock()
@@ -802,7 +833,29 @@ func (s *AgentSession) handleHistorySync(v *events.HistorySync) {
 	if len(convs) == 0 {
 		return
 	}
-	cutoff := time.Now().AddDate(0, 0, -historySyncDays).Unix()
+
+	lidToPN := make(map[string]string)
+	for _, m := range v.Data.GetPhoneNumberToLidMappings() {
+		if m == nil {
+			continue
+		}
+		pnParsed, err1 := types.ParseJID(m.GetPnJID())
+		lidParsed, err2 := types.ParseJID(m.GetLidJID())
+		if err1 == nil && err2 == nil && pnParsed.User != "" && lidParsed.User != "" {
+			pnUser := stripDeviceFromUser(pnParsed.User)
+			lidUser := stripDeviceFromUser(lidParsed.User)
+			if pnUser != "" && lidUser != "" {
+				lidToPN[lidUser] = pnUser
+				s.rememberPeerJID(pnUser, normalizeLIDJID(lidParsed))
+			}
+		}
+	}
+
+	var cutoff int64
+	if !isOnDemand {
+		cutoff = time.Now().AddDate(0, 0, -historySyncDays).Unix()
+	}
+
 	var recovered []MessageEvent
 	for _, conv := range convs {
 		if conv == nil {
@@ -815,6 +868,18 @@ func (s *AgentSession) handleHistorySync(v *events.HistorySync) {
 		if chatJID.Server != types.DefaultUserServer && chatJID.Server != types.HiddenUserServer {
 			continue
 		}
+		if pnRaw := strings.TrimSpace(conv.GetPnJID()); pnRaw != "" {
+			if pnParsed, err := types.ParseJID(pnRaw); err == nil && pnParsed.User != "" {
+				pnUser := stripDeviceFromUser(pnParsed.User)
+				if pnUser != "" && chatJID.Server == types.HiddenUserServer {
+					lidUser := stripDeviceFromUser(chatJID.User)
+					if lidUser != "" {
+						lidToPN[lidUser] = pnUser
+					}
+					s.rememberPeerJID(pnUser, normalizeLIDJID(chatJID))
+				}
+			}
+		}
 		for _, hmsg := range conv.GetMessages() {
 			if hmsg == nil {
 				continue
@@ -824,7 +889,7 @@ func (s *AgentSession) handleHistorySync(v *events.HistorySync) {
 				continue
 			}
 			ts := int64(webMsg.GetMessageTimestamp())
-			if ts < cutoff {
+			if cutoff > 0 && ts < cutoff {
 				continue
 			}
 			parsed, err := client.ParseWebMessage(chatJID, webMsg)
@@ -845,6 +910,17 @@ func (s *AgentSession) handleHistorySync(v *events.HistorySync) {
 			if msg.ID == "" {
 				continue
 			}
+			if msg.SenderPN == "" && msg.SenderLID != "" {
+				if pn := lidToPN[stripDeviceFromUser(msg.SenderLID)]; pn != "" {
+					msg.SenderPN = pn
+					pnJIDStr := types.NewJID(pn, types.DefaultUserServer).String()
+					msg.ChatJID = pnJIDStr
+					msg.To = pnJIDStr
+				}
+			}
+			if msg.HasMedia {
+				s.storeRawMedia(msg.ID, parsed.Message)
+			}
 			msg.IsHistorySync = true
 			recovered = append(recovered, msg)
 			if len(recovered) >= 500 {
@@ -861,7 +937,11 @@ func (s *AgentSession) handleHistorySync(v *events.HistorySync) {
 	sort.Slice(recovered, func(i, j int) bool {
 		return recovered[i].Timestamp < recovered[j].Timestamp
 	})
-	fmt.Printf("[HISTORY_SYNC][%s] procesando %d mensajes de los últimos %d días\n", s.AgentCode, len(recovered), historySyncDays)
+	syncLabel := fmt.Sprintf("ultimos_%dd", historySyncDays)
+	if isOnDemand {
+		syncLabel = "on_demand"
+	}
+	fmt.Printf("[HISTORY_SYNC][%s] (%s) procesando %d mensajes\n", s.AgentCode, syncLabel, len(recovered))
 	go func(items []MessageEvent) {
 		for _, msg := range items {
 			if s.manager != nil && s.manager.IsDraining() {
@@ -872,6 +952,66 @@ func (s *AgentSession) handleHistorySync(v *events.HistorySync) {
 			time.Sleep(150 * time.Millisecond)
 		}
 	}(recovered)
+}
+
+func (s *AgentSession) RequestHistorySync(
+	ctx context.Context,
+	phone, chatJIDStr, oldestMsgID string,
+	oldestFromMe bool,
+	oldestTs int64,
+	count int,
+) (string, string, error) {
+	client, connected := s.Client()
+	if !connected || client == nil {
+		return "", "", fmt.Errorf("WhatsApp not connected for agent %s", s.AgentCode)
+	}
+	oldestMsgID = strings.TrimSpace(oldestMsgID)
+	if oldestMsgID == "" {
+		return "", "", fmt.Errorf("oldest_msg_id is required")
+	}
+	if oldestTs > 1_000_000_000_000 {
+		oldestTs /= 1000
+	}
+	if oldestTs <= 0 {
+		return "", "", fmt.Errorf("oldest_msg_timestamp is required")
+	}
+	if count <= 0 {
+		count = 50
+	}
+	if count > 50 {
+		count = 50
+	}
+
+	var targetJID types.JID
+	if strings.TrimSpace(chatJIDStr) != "" {
+		parsed := parseJID(chatJIDStr)
+		if parsed.Server == types.HiddenUserServer {
+			targetJID = normalizeLIDJID(parsed)
+		} else {
+			targetJID = parsed.ToNonAD()
+		}
+	} else {
+		targetJID = s.resolveSendJID(client, phone)
+	}
+	if targetJID.IsEmpty() {
+		return "", "", fmt.Errorf("invalid phone or chat_jid")
+	}
+
+	anchor := &types.MessageInfo{
+		MessageSource: types.MessageSource{
+			Chat:     targetJID,
+			IsGroup:  false,
+			IsFromMe: oldestFromMe,
+		},
+		ID:        types.MessageID(oldestMsgID),
+		Timestamp: time.Unix(oldestTs, 0),
+	}
+	reqMsg := client.BuildHistorySyncRequest(anchor, count)
+	resp, err := client.SendPeerMessage(ctx, reqMsg)
+	if err != nil {
+		return "", targetJID.String(), err
+	}
+	return string(resp.ID), targetJID.String(), nil
 }
 
 func (s *AgentSession) handleDisconnected() {
@@ -993,12 +1133,18 @@ func (s *AgentSession) handleReceipt(receipt *events.Receipt) {
 }
 
 func (s *AgentSession) appendMessage(msg MessageEvent) {
+	if s.manager != nil && s.manager.eventsStore != nil {
+		s.manager.eventsStore.ArchiveMessage(s.AgentCode, msg)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, existing := range s.messages {
 		if existing.ID == msg.ID {
 			return
 		}
+	}
+	if msg.IsHistorySync && maxMsgHistLimit > 0 && len(s.messages) >= maxMsgHistLimit && msg.Timestamp < s.messages[0].Timestamp {
+		return
 	}
 	s.messages = append(s.messages, msg)
 	if maxMsgHistLimit > 0 && len(s.messages) > maxMsgHistLimit {

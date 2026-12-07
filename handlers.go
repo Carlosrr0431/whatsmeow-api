@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -841,8 +842,155 @@ func (app *App) handleGetMessages(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, APIResponse{Success: false, Message: "Session not found"})
 		return
 	}
+
+	q := r.URL.Query()
+	source := strings.TrimSpace(q.Get("source"))
+	sinceStr := strings.TrimSpace(q.Get("since"))
+	daysStr := strings.TrimSpace(q.Get("days"))
+	limitStr := strings.TrimSpace(q.Get("limit"))
+
+	useDisk := source == "disk" || sinceStr != "" || daysStr != ""
+	limit := 0
+	if limitStr != "" {
+		if n, err := strconv.Atoi(limitStr); err == nil && n > 0 {
+			limit = n
+			if limit > maxMsgHistLimit {
+				useDisk = true
+			}
+		}
+	}
+
+	if useDisk && app.manager != nil && app.manager.eventsStore != nil {
+		var sinceUnix int64
+		if sinceStr != "" {
+			if n, err := strconv.ParseInt(sinceStr, 10, 64); err == nil && n > 0 {
+				sinceUnix = n
+			}
+		} else if daysStr != "" {
+			if d, err := strconv.Atoi(daysStr); err == nil && d > 0 {
+				sinceUnix = time.Now().AddDate(0, 0, -d).Unix()
+			}
+		}
+		if limit <= 0 {
+			limit = 1000
+		}
+		if msgs, err := app.manager.eventsStore.GetArchivedMessages(code, sinceUnix, limit); err == nil {
+			writeJSON(w, http.StatusOK, APIResponse{
+				Success: true,
+				Data: map[string]interface{}{
+					"messages": msgs,
+					"total":    len(msgs),
+					"source":   "disk",
+				},
+			})
+			return
+		}
+	}
+
 	msgs := s.Messages()
+	if limit > 0 && len(msgs) > limit {
+		msgs = msgs[len(msgs)-limit:]
+	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: map[string]interface{}{"messages": msgs, "total": len(msgs)}})
+}
+
+func (app *App) handleSyncHistory(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, APIResponse{Success: false, Message: "Method not allowed"})
+		return
+	}
+	var req struct {
+		AgentCode          string `json:"agent_code"`
+		Phone              string `json:"phone"`
+		ChatJID            string `json:"chat_jid"`
+		OldestMsgID        string `json:"oldest_msg_id"`
+		OldestMsgFromMe    bool   `json:"oldest_msg_from_me"`
+		OldestMsgTimestamp int64  `json:"oldest_msg_timestamp"`
+		Count              int    `json:"count"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, APIResponse{Success: false, Message: "Invalid JSON body"})
+		return
+	}
+	s, ok := app.sessionFromRequest(w, r, req.AgentCode)
+	if !ok {
+		return
+	}
+	if _, okClient := app.clientReadyForSend(w, s); !okClient {
+		return
+	}
+	if strings.TrimSpace(req.Phone) == "" && strings.TrimSpace(req.ChatJID) == "" {
+		writeJSON(w, http.StatusBadRequest, APIResponse{Success: false, Message: "phone or chat_jid is required"})
+		return
+	}
+	if req.Count <= 0 {
+		req.Count = 50
+	}
+	if req.Count > 50 {
+		req.Count = 50
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+
+	reqID, chatJIDUsed, err := s.RequestHistorySync(
+		ctx,
+		req.Phone,
+		req.ChatJID,
+		req.OldestMsgID,
+		req.OldestMsgFromMe,
+		req.OldestMsgTimestamp,
+		req.Count,
+	)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, APIResponse{Success: false, Message: err.Error()})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Message: "History sync on-demand requested",
+		Data: map[string]interface{}{
+			"request_id": reqID,
+			"agent_code": s.AgentCode,
+			"chat_jid":   chatJIDUsed,
+			"count":      req.Count,
+		},
+	})
+}
+
+func (app *App) handleOutboxStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, APIResponse{Success: false, Message: "Method not allowed"})
+		return
+	}
+	if app.manager == nil || app.manager.eventsStore == nil {
+		writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: map[string]interface{}{"enabled": false}})
+		return
+	}
+	writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: app.manager.eventsStore.Stats()})
+}
+
+func (app *App) handleOutboxFlush(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, APIResponse{Success: false, Message: "Method not allowed"})
+		return
+	}
+	if app.manager == nil || app.manager.eventsStore == nil {
+		writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "events store disabled"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	defer cancel()
+	sent, failed := app.manager.eventsStore.FlushOutboxNow(ctx, 100)
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Data: map[string]interface{}{
+			"sent":   sent,
+			"failed": failed,
+			"stats":  app.manager.eventsStore.Stats(),
+		},
+	})
 }
 
 func (app *App) handleDownloadMedia(w http.ResponseWriter, r *http.Request) {

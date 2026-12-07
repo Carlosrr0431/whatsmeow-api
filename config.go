@@ -27,6 +27,10 @@ var (
 	sendMaxDelayMs int
 	sendJitterMs   int
 
+	// Persistencia en disco y reintento de webhooks en SQLite.
+	messageArchiveDays   int
+	outboxRetentionHours int
+
 	// Reintento de webhook ante errores 5xx.
 	webhookRetryMax     int
 	webhookRetryDelayMs int
@@ -36,6 +40,8 @@ func initRuntimeConfig() {
 	maxMsgHistLimit = envInt("MAX_MSG_HISTORY", 300)
 	maxRawMediaLimit = envInt("MAX_RAW_MEDIA_CACHE", 120)
 	historySyncDays = envInt("HISTORY_SYNC_DAYS", 7)
+	messageArchiveDays = envInt("MESSAGE_ARCHIVE_DAYS", 14)
+	outboxRetentionHours = envInt("OUTBOX_RETENTION_HOURS", 168)
 	skipGroupsAndBroadcast = envBool("SKIP_GROUPS", true)
 	verboseLogs = envBool("VERBOSE_LOGS", false)
 	sqliteBusyTimeoutMS = envInt("SQLITE_BUSY_TIMEOUT_MS", 15000)
