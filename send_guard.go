@@ -40,6 +40,183 @@ func digitsOnlyPhone(phone string) string {
 	return b.String()
 }
 
+func canonicalPhoneDigits(phone string) string {
+	d := strings.TrimLeft(digitsOnlyPhone(phone), "0")
+	if len(d) < 8 {
+		return ""
+	}
+	if strings.HasPrefix(d, "549") && len(d) >= 12 && len(d) <= 14 {
+		return d
+	}
+	if strings.HasPrefix(d, "54") && !strings.HasPrefix(d, "549") && len(d) >= 11 && len(d) <= 13 {
+		return "549" + d[2:]
+	}
+	if len(d) == 10 {
+		return "549" + d
+	}
+	return d
+}
+
+func samePhoneNumber(a, b string) bool {
+	ca := canonicalPhoneDigits(a)
+	cb := canonicalPhoneDigits(b)
+	if ca == "" || cb == "" {
+		return false
+	}
+	return ca == cb
+}
+
+func (s *AgentSession) clientSnapshot() *whatsmeow.Client {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	client := s.client
+	s.mu.RUnlock()
+	return client
+}
+
+func ownIdentityFromClient(client *whatsmeow.Client) (ownPhone string, ownPN types.JID, ownLID types.JID) {
+	if client == nil || client.Store == nil || client.Store.ID == nil {
+		return "", types.EmptyJID, types.EmptyJID
+	}
+	ownPN = client.Store.ID.ToNonAD()
+	ownPhone = stripDeviceFromUser(ownPN.User)
+	if !client.Store.LID.IsEmpty() {
+		ownLID = normalizeLIDJID(client.Store.LID.ToNonAD())
+	} else if client.Store.LIDs != nil && !ownPN.IsEmpty() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if lid, err := client.Store.LIDs.GetLIDForPN(ctx, ownPN); err == nil && !lid.IsEmpty() {
+			ownLID = normalizeLIDJID(lid.ToNonAD())
+		}
+	}
+	return ownPhone, ownPN, ownLID
+}
+
+func isOwnPhoneForClient(client *whatsmeow.Client, phone string) bool {
+	ownPhone, _, _ := ownIdentityFromClient(client)
+	return ownPhone != "" && samePhoneNumber(ownPhone, phone)
+}
+
+func isOwnJIDForClient(client *whatsmeow.Client, jid types.JID) bool {
+	if jid.IsEmpty() {
+		return false
+	}
+	ownPhone, _, ownLID := ownIdentityFromClient(client)
+	if ownPhone == "" {
+		return false
+	}
+	if jid.Server == types.DefaultUserServer {
+		return samePhoneNumber(ownPhone, jid.User)
+	}
+	if jid.Server == types.HiddenUserServer {
+		norm := normalizeLIDJID(jid)
+		if !ownLID.IsEmpty() && lidUserFromJID(norm) == lidUserFromJID(ownLID) {
+			return true
+		}
+		if client != nil && client.Store != nil && client.Store.LIDs != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if pn, err := client.Store.LIDs.GetPNForLID(ctx, norm); err == nil && !pn.IsEmpty() {
+				return samePhoneNumber(ownPhone, pn.User)
+			}
+		}
+	}
+	return false
+}
+
+func selfChatJIDFromClient(client *whatsmeow.Client) types.JID {
+	_, ownPN, ownLID := ownIdentityFromClient(client)
+	if !ownLID.IsEmpty() {
+		return ownLID
+	}
+	return ownPN
+}
+
+func isValidPhoneJIDMappingWithClient(client *whatsmeow.Client, phone string, jid types.JID) bool {
+	digits := digitsOnlyPhone(phone)
+	if len(digits) < 8 || jid.IsEmpty() {
+		return false
+	}
+	if len(digits) > 13 && !strings.HasPrefix(digits, "54") {
+		return false
+	}
+	if jid.Server != types.DefaultUserServer && jid.Server != types.HiddenUserServer {
+		return false
+	}
+
+	ownPhone, _, ownLID := ownIdentityFromClient(client)
+	isSelfPhone := ownPhone != "" && samePhoneNumber(ownPhone, digits)
+
+	if jid.Server == types.DefaultUserServer {
+		return samePhoneNumber(digits, jid.User)
+	}
+
+	normLID := normalizeLIDJID(jid)
+	if isSelfPhone {
+		return isOwnJIDForClient(client, normLID)
+	}
+	if !ownLID.IsEmpty() && lidUserFromJID(normLID) == lidUserFromJID(ownLID) {
+		return false
+	}
+	if client != nil && client.Store != nil && client.Store.LIDs != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if pn, err := client.Store.LIDs.GetPNForLID(ctx, normLID); err == nil && !pn.IsEmpty() {
+			if !samePhoneNumber(digits, pn.User) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (s *AgentSession) ownPhone() string {
+	ownPhone, _, _ := ownIdentityFromClient(s.clientSnapshot())
+	return ownPhone
+}
+
+func (s *AgentSession) isOwnPhone(phone string) bool {
+	return isOwnPhoneForClient(s.clientSnapshot(), phone)
+}
+
+func (s *AgentSession) selfChatJID(client *whatsmeow.Client) types.JID {
+	if client == nil {
+		client = s.clientSnapshot()
+	}
+	return selfChatJIDFromClient(client)
+}
+
+func (s *AgentSession) resolveSelfOnlyJID(client *whatsmeow.Client, reqPhone string) (types.JID, error) {
+	if s == nil {
+		return types.EmptyJID, fmt.Errorf("self_only blocked: session is nil")
+	}
+	if client == nil {
+		client = s.clientSnapshot()
+	}
+	ownPhone, ownPN, _ := ownIdentityFromClient(client)
+	if ownPhone == "" || ownPN.IsEmpty() {
+		return types.EmptyJID, fmt.Errorf("self_only blocked: session %s has no authenticated phone", s.AgentCode)
+	}
+	trimmed := strings.TrimSpace(reqPhone)
+	if trimmed != "" && !strings.EqualFold(trimmed, "self") {
+		if strings.Contains(trimmed, "@") {
+			parsed := parseJID(trimmed)
+			if !isOwnJIDForClient(client, parsed) {
+				return types.EmptyJID, fmt.Errorf("self_only blocked: jid %s does not belong to agent %s (%s)", parsed.String(), s.AgentCode, ownPhone)
+			}
+		} else if !samePhoneNumber(ownPhone, trimmed) {
+			return types.EmptyJID, fmt.Errorf("self_only blocked: phone %s does not match agent %s own phone %s", trimmed, s.AgentCode, ownPhone)
+		}
+	}
+	target := selfChatJIDFromClient(client)
+	if target.IsEmpty() || !isOwnJIDForClient(client, target) {
+		return types.EmptyJID, fmt.Errorf("self_only blocked: unable to verify own self-chat JID for %s", s.AgentCode)
+	}
+	return target, nil
+}
+
 func phoneLookupKeys(digits string) []string {
 	digits = strings.TrimSpace(digits)
 	if digits == "" {
@@ -76,12 +253,18 @@ func (s *AgentSession) jidCachePath() string {
 	if s == nil || s.sessionDir == "" {
 		return ""
 	}
-	return filepath.Join(s.sessionDir, "jid_cache.json")
+	return filepath.Join(s.sessionDir, "jid_cache_v2.json")
 }
 
 func (s *AgentSession) loadJIDCacheFromDisk() {
 	if s == nil {
 		return
+	}
+	if s.sessionDir != "" {
+		legacyPath := filepath.Join(s.sessionDir, "jid_cache.json")
+		if err := os.Remove(legacyPath); err == nil {
+			fmt.Printf("[JID-CACHE][%s] removed legacy poisoned jid_cache.json\n", s.AgentCode)
+		}
 	}
 	path := s.jidCachePath()
 	if path == "" {
@@ -95,13 +278,10 @@ func (s *AgentSession) loadJIDCacheFromDisk() {
 	if err := json.Unmarshal(data, &stored); err != nil || len(stored) == 0 {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.jidByPhone == nil {
-		s.jidByPhone = map[string]jidCacheEntry{}
-	}
+	client := s.clientSnapshot()
 	now := time.Now()
-	loaded := 0
+	validated := make(map[string]jidCacheEntry, len(stored))
+	dropped := 0
 	for phone, entry := range stored {
 		if !entry.Present || entry.JIDStr == "" {
 			continue
@@ -113,12 +293,32 @@ func (s *AgentSession) loadJIDCacheFromDisk() {
 		if err != nil || jid.IsEmpty() {
 			continue
 		}
-		entry.JID = jid.ToNonAD()
-		s.jidByPhone[phone] = entry
-		loaded++
+		if jid.Server == types.HiddenUserServer {
+			jid = normalizeLIDJID(jid)
+		} else {
+			jid = jid.ToNonAD()
+		}
+		if !isValidPhoneJIDMappingWithClient(client, phone, jid) {
+			dropped++
+			continue
+		}
+		entry.JID = jid
+		entry.JIDStr = jid.String()
+		validated[phone] = entry
 	}
-	if loaded > 0 {
-		fmt.Printf("[JID-CACHE][%s] loaded %d entries\n", s.AgentCode, loaded)
+	s.mu.Lock()
+	if s.jidByPhone == nil {
+		s.jidByPhone = map[string]jidCacheEntry{}
+	}
+	for phone, entry := range validated {
+		s.jidByPhone[phone] = entry
+	}
+	if dropped > 0 {
+		s.persistJIDCacheLocked()
+	}
+	s.mu.Unlock()
+	if len(validated) > 0 || dropped > 0 {
+		fmt.Printf("[JID-CACHE][%s] loaded %d entries (dropped=%d)\n", s.AgentCode, len(validated), dropped)
 	}
 }
 
@@ -157,7 +357,15 @@ func (s *AgentSession) rememberPeerJID(phone string, jid types.JID) {
 	} else {
 		jid = jid.ToNonAD()
 	}
-	keys := phoneLookupKeys(digitsOnlyPhone(phone))
+	digits := digitsOnlyPhone(phone)
+	client := s.clientSnapshot()
+	if !isValidPhoneJIDMappingWithClient(client, digits, jid) {
+		if digits != "" {
+			fmt.Printf("[JID-GUARD][%s] rejected invalid mapping phone=%s -> jid=%s\n", s.AgentCode, digits, jid.String())
+		}
+		return
+	}
+	keys := phoneLookupKeys(digits)
 	if len(keys) == 0 {
 		return
 	}
@@ -208,7 +416,14 @@ func (s *AgentSession) rememberInboundPeer(info types.MessageInfo, senderPN, cha
 	if chat.Server != types.DefaultUserServer && chat.Server != types.HiddenUserServer {
 		return
 	}
-	s.rememberPeerJID(senderPN, chat)
+	client := s.clientSnapshot()
+	if info.IsFromMe && senderPN != "" && isOwnPhoneForClient(client, senderPN) && !isOwnJIDForClient(client, chat) {
+		fmt.Printf("[JID-GUARD][%s] blocked IsFromMe self-phone poisoning phone=%s -> chat=%s\n", s.AgentCode, senderPN, chat.String())
+		return
+	}
+	if senderPN != "" {
+		s.rememberPeerJID(senderPN, chat)
+	}
 	if senderPN == "" && chat.Server == types.DefaultUserServer {
 		s.rememberPeerJID(chat.User, chat)
 	}
@@ -218,43 +433,61 @@ func (s *AgentSession) lookupPeerJID(phone string) (types.JID, bool, bool) {
 	if s == nil {
 		return types.EmptyJID, false, false
 	}
-	keys := phoneLookupKeys(digitsOnlyPhone(phone))
+	digits := digitsOnlyPhone(phone)
+	keys := phoneLookupKeys(digits)
 	if len(keys) == 0 {
 		return types.EmptyJID, false, false
 	}
 	now := time.Now()
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.jidByPhone == nil {
+	client := s.client
+	var found bool
+	var entry jidCacheEntry
+	if s.jidByPhone != nil {
+		for _, key := range keys {
+			e, ok := s.jidByPhone[key]
+			if !ok {
+				continue
+			}
+			ttl := jidPositiveTTL
+			if !e.Present {
+				ttl = jidNegativeTTL
+			}
+			if !e.At.IsZero() && now.Sub(e.At) > ttl {
+				continue
+			}
+			entry = e
+			found = true
+			break
+		}
+	}
+	s.mu.RUnlock()
+
+	if !found {
 		return types.EmptyJID, false, false
 	}
-	for _, key := range keys {
-		entry, ok := s.jidByPhone[key]
-		if !ok {
-			continue
-		}
-		ttl := jidPositiveTTL
-		if !entry.Present {
-			ttl = jidNegativeTTL
-		}
-		if !entry.At.IsZero() && now.Sub(entry.At) > ttl {
-			continue
-		}
-		if !entry.Present {
-			return types.EmptyJID, false, true
-		}
-		if entry.JID.IsEmpty() && entry.JIDStr != "" {
-			if parsed, err := types.ParseJID(entry.JIDStr); err == nil {
-				return parsed.ToNonAD(), true, false
-			}
-			continue
-		}
-		if entry.JID.IsEmpty() {
-			continue
-		}
-		return entry.JID, true, false
+	if !entry.Present {
+		return types.EmptyJID, false, true
 	}
-	return types.EmptyJID, false, false
+	jid := entry.JID
+	if jid.IsEmpty() && entry.JIDStr != "" {
+		if parsed, err := types.ParseJID(entry.JIDStr); err == nil {
+			jid = parsed
+		}
+	}
+	if jid.IsEmpty() {
+		return types.EmptyJID, false, false
+	}
+	if jid.Server == types.HiddenUserServer {
+		jid = normalizeLIDJID(jid)
+	} else {
+		jid = jid.ToNonAD()
+	}
+	if !isValidPhoneJIDMappingWithClient(client, digits, jid) {
+		fmt.Printf("[JID-GUARD][%s] ignored poisoned cache entry phone=%s -> jid=%s\n", s.AgentCode, digits, jid.String())
+		return types.EmptyJID, false, false
+	}
+	return jid, true, false
 }
 
 func (s *AgentSession) allowOnWhatsAppQuery() bool {
@@ -272,10 +505,13 @@ func (s *AgentSession) allowOnWhatsAppQuery() bool {
 
 // resolveSendJIDCached evita IsOnWhatsApp en cada envío: usa JID de chats
 // entrantes / envíos previos. IsOnWhatsApp es la consulta que más bloqueos genera.
-func resolveSendJIDCached(s *AgentSession, _ *whatsmeow.Client, phone string) types.JID {
+func resolveSendJIDCached(s *AgentSession, client *whatsmeow.Client, phone string) types.JID {
 	phone = strings.TrimSpace(phone)
 	if phone == "" {
 		return types.EmptyJID
+	}
+	if client == nil && s != nil {
+		client = s.clientSnapshot()
 	}
 	if strings.Contains(phone, "@") {
 		jid := parseJID(phone)
@@ -284,13 +520,21 @@ func resolveSendJIDCached(s *AgentSession, _ *whatsmeow.Client, phone string) ty
 		} else {
 			jid = jid.ToNonAD()
 		}
-		if s != nil && !jid.IsEmpty() {
-			s.rememberPeerJID(digitsOnlyPhone(phone), jid)
+		if s != nil && !jid.IsEmpty() && jid.Server == types.DefaultUserServer {
+			s.rememberPeerJID(jid.User, jid)
 		}
 		return jid
 	}
 
 	digits := digitsOnlyPhone(phone)
+	// Fast path seguro para auto-mensajes al propio número del agente:
+	// NUNCA consultar jidByPhone (evita desvío a terceros); resolver directo desde el Store propio.
+	if isOwnPhoneForClient(client, digits) {
+		if selfJID := selfChatJIDFromClient(client); !selfJID.IsEmpty() {
+			return selfJID
+		}
+	}
+
 	if s != nil {
 		if cached, ok, missing := s.lookupPeerJID(digits); missing {
 			return parseJID(digits)

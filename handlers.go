@@ -443,6 +443,7 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		AgentCode string `json:"agent_code"`
 		Phone     string `json:"phone"`
 		Message   string `json:"message"`
+		SelfOnly  bool   `json:"self_only"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, APIResponse{Success: false, Message: "Invalid request body"})
@@ -456,19 +457,39 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	if !okClient {
 		return
 	}
-	if req.Phone == "" || req.Message == "" {
+	if (!req.SelfOnly && req.Phone == "") || req.Message == "" {
 		writeJSON(w, http.StatusBadRequest, APIResponse{Success: false, Message: "phone and message are required"})
 		return
 	}
 
-	jid := s.resolveSendJID(client, req.Phone)
+	var jid types.JID
+	if req.SelfOnly {
+		var errSelf error
+		jid, errSelf = s.resolveSelfOnlyJID(client, req.Phone)
+		if errSelf != nil {
+			fmt.Printf("[SELF-ONLY-BLOCKED][%s] %v\n", s.AgentCode, errSelf)
+			writeJSON(w, http.StatusForbidden, APIResponse{Success: false, Message: errSelf.Error()})
+			return
+		}
+	} else {
+		jid = s.resolveSendJID(client, req.Phone)
+	}
 	msg := &waE2E.Message{Conversation: proto.String(req.Message)}
 	resp, err := s.sendWithHumanPacing(client, jid, msg)
 	if err != nil && strings.Contains(strings.ToLower(err.Error()), "websocket not connected") {
 		if err2 := s.EnsureConnected(); err2 == nil {
 			if c2, ok2 := s.Client(); ok2 {
 				client = c2
-				jid = s.resolveSendJID(client, req.Phone)
+				if req.SelfOnly {
+					var errSelf error
+					jid, errSelf = s.resolveSelfOnlyJID(client, req.Phone)
+					if errSelf != nil {
+						writeJSON(w, http.StatusForbidden, APIResponse{Success: false, Message: errSelf.Error()})
+						return
+					}
+				} else {
+					jid = s.resolveSendJID(client, req.Phone)
+				}
 				resp, err = s.sendWithHumanPacing(client, jid, msg)
 			}
 		}
@@ -479,7 +500,7 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	phoneHint := ""
 	rawPhone := strings.TrimSpace(req.Phone)
-	if !strings.Contains(rawPhone, "@") {
+	if !strings.Contains(rawPhone, "@") && !strings.EqualFold(rawPhone, "self") {
 		phoneHint = strings.TrimPrefix(rawPhone, "+")
 		phoneHint = strings.ReplaceAll(phoneHint, " ", "")
 		phoneHint = strings.ReplaceAll(phoneHint, "-", "")
@@ -487,11 +508,19 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		phoneHint = strings.Split(rawPhone, "@")[0]
 		phoneHint = stripDeviceFromUser(phoneHint)
 	}
+	if req.SelfOnly && phoneHint == "" {
+		phoneHint = s.ownPhone()
+	}
 	s.storeSentMessage(resp.ID, jid.String(), req.Message, "text", resp.Timestamp.Unix(), phoneHint)
 	writeJSON(w, http.StatusOK, APIResponse{
 		Success: true,
 		Message: "Message sent",
-		Data:    map[string]interface{}{"message_id": resp.ID, "timestamp": resp.Timestamp.Unix()},
+		Data: map[string]interface{}{
+			"message_id": resp.ID,
+			"timestamp":  resp.Timestamp.Unix(),
+			"to_jid":     jid.String(),
+			"self_only":  req.SelfOnly,
+		},
 	})
 }
 
@@ -501,6 +530,7 @@ func (app *App) handleSendImage(w http.ResponseWriter, r *http.Request) {
 		Phone     string `json:"phone"`
 		Image     string `json:"image"`
 		Caption   string `json:"caption"`
+		SelfOnly  bool   `json:"self_only"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, APIResponse{Success: false, Message: "Invalid request body"})
@@ -513,6 +543,7 @@ func (app *App) handleSendImage(w http.ResponseWriter, r *http.Request) {
 		Caption:   req.Caption,
 		Type:      "image",
 		Mimetype:  "image/jpeg",
+		SelfOnly:  req.SelfOnly,
 	})
 }
 
@@ -524,6 +555,7 @@ type mediaSendRequest struct {
 	Type      string
 	Mimetype  string
 	Filename  string
+	SelfOnly  bool
 }
 
 func (app *App) handleSendMedia(w http.ResponseWriter, r *http.Request) {
@@ -536,6 +568,7 @@ func (app *App) handleSendMedia(w http.ResponseWriter, r *http.Request) {
 		Type      string `json:"type"`
 		Mimetype  string `json:"mimetype"`
 		Filename  string `json:"filename"`
+		SelfOnly  bool   `json:"self_only"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, APIResponse{Success: false, Message: "Invalid request body"})
@@ -553,6 +586,7 @@ func (app *App) handleSendMedia(w http.ResponseWriter, r *http.Request) {
 		Type:      req.Type,
 		Mimetype:  req.Mimetype,
 		Filename:  req.Filename,
+		SelfOnly:  req.SelfOnly,
 	})
 }
 
@@ -565,9 +599,16 @@ func (app *App) sendMediaInternal(w http.ResponseWriter, r *http.Request, req me
 	if !okClient {
 		return
 	}
-	if req.Phone == "" || req.Media == "" {
+	if (!req.SelfOnly && req.Phone == "") || req.Media == "" {
 		writeJSON(w, http.StatusBadRequest, APIResponse{Success: false, Message: "phone and media are required"})
 		return
+	}
+	if req.SelfOnly {
+		if _, errSelf := s.resolveSelfOnlyJID(client, req.Phone); errSelf != nil {
+			fmt.Printf("[SELF-ONLY-BLOCKED][%s] %v\n", s.AgentCode, errSelf)
+			writeJSON(w, http.StatusForbidden, APIResponse{Success: false, Message: errSelf.Error()})
+			return
+		}
 	}
 
 	mediaType := strings.ToLower(strings.TrimSpace(req.Type))
@@ -630,7 +671,17 @@ func (app *App) sendMediaInternal(w http.ResponseWriter, r *http.Request, req me
 		return
 	}
 
-	jid := s.resolveSendJID(client, req.Phone)
+	var jid types.JID
+	if req.SelfOnly {
+		var errSelf error
+		jid, errSelf = s.resolveSelfOnlyJID(client, req.Phone)
+		if errSelf != nil {
+			writeJSON(w, http.StatusForbidden, APIResponse{Success: false, Message: errSelf.Error()})
+			return
+		}
+	} else {
+		jid = s.resolveSendJID(client, req.Phone)
+	}
 	var msg *waE2E.Message
 	switch mediaType {
 	case "image":
@@ -697,7 +748,16 @@ func (app *App) sendMediaInternal(w http.ResponseWriter, r *http.Request, req me
 		if err2 := s.EnsureConnected(); err2 == nil {
 			if c2, ok2 := s.Client(); ok2 {
 				client = c2
-				jid = s.resolveSendJID(client, req.Phone)
+				if req.SelfOnly {
+					var errSelf error
+					jid, errSelf = s.resolveSelfOnlyJID(client, req.Phone)
+					if errSelf != nil {
+						writeJSON(w, http.StatusForbidden, APIResponse{Success: false, Message: errSelf.Error()})
+						return
+					}
+				} else {
+					jid = s.resolveSendJID(client, req.Phone)
+				}
 				resp, err = s.sendWithHumanPacing(client, jid, msg)
 			}
 		}
@@ -714,12 +774,15 @@ func (app *App) sendMediaInternal(w http.ResponseWriter, r *http.Request, req me
 	}
 	phoneHint := ""
 	rawPhone := strings.TrimSpace(req.Phone)
-	if !strings.Contains(rawPhone, "@") {
+	if !strings.Contains(rawPhone, "@") && !strings.EqualFold(rawPhone, "self") {
 		phoneHint = strings.TrimPrefix(rawPhone, "+")
 		phoneHint = strings.ReplaceAll(phoneHint, " ", "")
 		phoneHint = strings.ReplaceAll(phoneHint, "-", "")
 	} else if strings.HasSuffix(rawPhone, "@s.whatsapp.net") {
 		phoneHint = strings.Split(rawPhone, "@")[0]
+	}
+	if req.SelfOnly && phoneHint == "" {
+		phoneHint = s.ownPhone()
 	}
 	s.storeSentMessage(resp.ID, jid.String(), body, mediaType, resp.Timestamp.Unix(), phoneHint)
 	writeJSON(w, http.StatusOK, APIResponse{
@@ -729,6 +792,8 @@ func (app *App) sendMediaInternal(w http.ResponseWriter, r *http.Request, req me
 			"message_id": resp.ID,
 			"timestamp":  resp.Timestamp.Unix(),
 			"type":       mediaType,
+			"to_jid":     jid.String(),
+			"self_only":  req.SelfOnly,
 		},
 	})
 }
@@ -1287,6 +1352,17 @@ func (app *App) handleCheckNumber(w http.ResponseWriter, r *http.Request) {
 	if phone == "" {
 		writeJSON(w, http.StatusBadRequest, APIResponse{Success: false, Message: "phone parameter is required"})
 		return
+	}
+	if isOwnPhoneForClient(client, phone) {
+		if selfJID := selfChatJIDFromClient(client); !selfJID.IsEmpty() {
+			writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: map[string]interface{}{
+				"registered": true,
+				"jid":        selfJID.String(),
+				"self":       true,
+				"cached":     true,
+			}})
+			return
+		}
 	}
 	if cached, ok, missing := s.lookupPeerJID(phone); missing {
 		writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: map[string]interface{}{"registered": false, "cached": true}})

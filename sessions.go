@@ -39,12 +39,13 @@ type SessionRegistry struct {
 }
 
 type SessionStatusInfo struct {
-	AgentCode   string `json:"agent_code"`
-	Status      string `json:"status"`
-	Phone       string `json:"phone"`
-	HasSession  bool   `json:"has_session"`
-	WebhookURL  string `json:"webhook_url,omitempty"`
-	Connected   bool   `json:"connected"`
+	AgentCode  string `json:"agent_code"`
+	Status     string `json:"status"`
+	Phone      string `json:"phone"`
+	LID        string `json:"lid,omitempty"`
+	HasSession bool   `json:"has_session"`
+	WebhookURL string `json:"webhook_url,omitempty"`
+	Connected  bool   `json:"connected"`
 }
 
 type AgentSession struct {
@@ -521,6 +522,9 @@ func (s *AgentSession) StatusInfo() SessionStatusInfo {
 	if loggedIn {
 		info.HasSession = true
 		info.Phone = s.client.Store.ID.User
+		if !s.client.Store.LID.IsEmpty() {
+			info.LID = normalizeLIDJID(s.client.Store.LID.ToNonAD()).String()
+		}
 	}
 
 	liveWS := s.client != nil && s.client.IsConnected()
@@ -1821,32 +1825,47 @@ func (s *AgentSession) resolveJIDToPhone(jid types.JID) string {
 }
 
 func (s *AgentSession) enrichJIDs(info types.MessageInfo) (chatJID, senderPN, senderLID string) {
-	if info.Sender.Server == types.HiddenUserServer {
-		senderLID = lidUserFromJID(info.Sender)
-	} else if info.SenderAlt.Server == types.HiddenUserServer {
-		senderLID = lidUserFromJID(info.SenderAlt)
-	}
-
 	chatJID = info.Chat.String()
-	if info.IsFromMe && info.RecipientAlt.User != "" {
-		chatJID = info.RecipientAlt.String()
-		senderPN = info.RecipientAlt.User
-	} else if !info.IsGroup && !info.IsFromMe && info.SenderAlt.User != "" {
-		chatJID = info.SenderAlt.String()
-		senderPN = info.SenderAlt.User
-	} else if info.Chat.Server == types.HiddenUserServer && info.RecipientAlt.User != "" {
-		chatJID = info.RecipientAlt.String()
-		senderPN = info.RecipientAlt.User
-	}
 
-	if senderPN == "" {
-		senderPN = s.resolveJIDToPhone(info.SenderAlt)
-	}
-	if senderPN == "" {
-		senderPN = s.resolveJIDToPhone(info.Sender)
-	}
-	if senderPN == "" && info.IsFromMe {
-		senderPN = s.resolveJIDToPhone(info.RecipientAlt)
+	// En chats 1:1 salientes (IsFromMe), info.Sender/info.SenderAlt son del PROPIO agente,
+	// nunca del contacto destino. El destinatario está en info.RecipientAlt / info.Chat.
+	if !info.IsGroup && info.IsFromMe {
+		if info.Chat.Server == types.HiddenUserServer {
+			senderLID = lidUserFromJID(info.Chat)
+		} else if info.RecipientAlt.Server == types.HiddenUserServer {
+			senderLID = lidUserFromJID(info.RecipientAlt)
+		}
+
+		if info.RecipientAlt.User != "" {
+			chatJID = info.RecipientAlt.String()
+			senderPN = s.resolveJIDToPhone(info.RecipientAlt)
+		}
+		if senderPN == "" {
+			senderPN = s.resolveJIDToPhone(info.Chat)
+		}
+	} else {
+		if info.Sender.Server == types.HiddenUserServer {
+			senderLID = lidUserFromJID(info.Sender)
+		} else if info.SenderAlt.Server == types.HiddenUserServer {
+			senderLID = lidUserFromJID(info.SenderAlt)
+		} else if !info.IsGroup && info.Chat.Server == types.HiddenUserServer {
+			senderLID = lidUserFromJID(info.Chat)
+		}
+
+		if !info.IsGroup && info.SenderAlt.User != "" {
+			chatJID = info.SenderAlt.String()
+			senderPN = info.SenderAlt.User
+		} else if info.Chat.Server == types.HiddenUserServer && info.RecipientAlt.User != "" {
+			chatJID = info.RecipientAlt.String()
+			senderPN = info.RecipientAlt.User
+		}
+
+		if senderPN == "" {
+			senderPN = s.resolveJIDToPhone(info.SenderAlt)
+		}
+		if senderPN == "" {
+			senderPN = s.resolveJIDToPhone(info.Sender)
+		}
 	}
 
 	if chatParsed, err := types.ParseJID(chatJID); err == nil {
