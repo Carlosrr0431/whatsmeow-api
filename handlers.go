@@ -457,13 +457,18 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	if !okClient {
 		return
 	}
-	if (!req.SelfOnly && req.Phone == "") || req.Message == "" {
+	forcedSelfOnly := !req.SelfOnly && isInternalSelfOnlyContent(req.Message)
+	effectiveSelfOnly := req.SelfOnly || forcedSelfOnly
+	if (!effectiveSelfOnly && req.Phone == "") || req.Message == "" {
 		writeJSON(w, http.StatusBadRequest, APIResponse{Success: false, Message: "phone and message are required"})
 		return
 	}
+	if forcedSelfOnly {
+		fmt.Printf("[SELF-ONLY-FORCED][%s] internal agent message detected without self_only=true; enforcing self-chat only\n", s.AgentCode)
+	}
 
 	var jid types.JID
-	if req.SelfOnly {
+	if effectiveSelfOnly {
 		var errSelf error
 		jid, errSelf = s.resolveSelfOnlyJID(client, req.Phone)
 		if errSelf != nil {
@@ -480,7 +485,7 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		if err2 := s.EnsureConnected(); err2 == nil {
 			if c2, ok2 := s.Client(); ok2 {
 				client = c2
-				if req.SelfOnly {
+				if effectiveSelfOnly {
 					var errSelf error
 					jid, errSelf = s.resolveSelfOnlyJID(client, req.Phone)
 					if errSelf != nil {
@@ -495,7 +500,11 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, APIResponse{Success: false, Message: err.Error()})
+		status := http.StatusInternalServerError
+		if strings.Contains(err.Error(), "self_only") {
+			status = http.StatusForbidden
+		}
+		writeJSON(w, status, APIResponse{Success: false, Message: err.Error()})
 		return
 	}
 	phoneHint := ""
@@ -508,7 +517,7 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		phoneHint = strings.Split(rawPhone, "@")[0]
 		phoneHint = stripDeviceFromUser(phoneHint)
 	}
-	if req.SelfOnly && phoneHint == "" {
+	if effectiveSelfOnly && phoneHint == "" {
 		phoneHint = s.ownPhone()
 	}
 	s.storeSentMessage(resp.ID, jid.String(), req.Message, "text", resp.Timestamp.Unix(), phoneHint)
@@ -516,10 +525,11 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		Success: true,
 		Message: "Message sent",
 		Data: map[string]interface{}{
-			"message_id": resp.ID,
-			"timestamp":  resp.Timestamp.Unix(),
-			"to_jid":     jid.String(),
-			"self_only":  req.SelfOnly,
+			"message_id":       resp.ID,
+			"timestamp":        resp.Timestamp.Unix(),
+			"to_jid":           jid.String(),
+			"self_only":        effectiveSelfOnly,
+			"forced_self_only": forcedSelfOnly,
 		},
 	})
 }
@@ -599,11 +609,13 @@ func (app *App) sendMediaInternal(w http.ResponseWriter, r *http.Request, req me
 	if !okClient {
 		return
 	}
-	if (!req.SelfOnly && req.Phone == "") || req.Media == "" {
+	forcedSelfOnly := !req.SelfOnly && isInternalSelfOnlyContent(req.Caption)
+	effectiveSelfOnly := req.SelfOnly || forcedSelfOnly
+	if (!effectiveSelfOnly && req.Phone == "") || req.Media == "" {
 		writeJSON(w, http.StatusBadRequest, APIResponse{Success: false, Message: "phone and media are required"})
 		return
 	}
-	if req.SelfOnly {
+	if effectiveSelfOnly {
 		if _, errSelf := s.resolveSelfOnlyJID(client, req.Phone); errSelf != nil {
 			fmt.Printf("[SELF-ONLY-BLOCKED][%s] %v\n", s.AgentCode, errSelf)
 			writeJSON(w, http.StatusForbidden, APIResponse{Success: false, Message: errSelf.Error()})
@@ -672,7 +684,7 @@ func (app *App) sendMediaInternal(w http.ResponseWriter, r *http.Request, req me
 	}
 
 	var jid types.JID
-	if req.SelfOnly {
+	if effectiveSelfOnly {
 		var errSelf error
 		jid, errSelf = s.resolveSelfOnlyJID(client, req.Phone)
 		if errSelf != nil {
@@ -748,7 +760,7 @@ func (app *App) sendMediaInternal(w http.ResponseWriter, r *http.Request, req me
 		if err2 := s.EnsureConnected(); err2 == nil {
 			if c2, ok2 := s.Client(); ok2 {
 				client = c2
-				if req.SelfOnly {
+				if effectiveSelfOnly {
 					var errSelf error
 					jid, errSelf = s.resolveSelfOnlyJID(client, req.Phone)
 					if errSelf != nil {
@@ -763,7 +775,11 @@ func (app *App) sendMediaInternal(w http.ResponseWriter, r *http.Request, req me
 		}
 	}
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, APIResponse{Success: false, Message: err.Error()})
+		status := http.StatusInternalServerError
+		if strings.Contains(err.Error(), "self_only") {
+			status = http.StatusForbidden
+		}
+		writeJSON(w, status, APIResponse{Success: false, Message: err.Error()})
 		return
 	}
 	s.storeRawMedia(resp.ID, msg)
@@ -781,7 +797,7 @@ func (app *App) sendMediaInternal(w http.ResponseWriter, r *http.Request, req me
 	} else if strings.HasSuffix(rawPhone, "@s.whatsapp.net") {
 		phoneHint = strings.Split(rawPhone, "@")[0]
 	}
-	if req.SelfOnly && phoneHint == "" {
+	if effectiveSelfOnly && phoneHint == "" {
 		phoneHint = s.ownPhone()
 	}
 	s.storeSentMessage(resp.ID, jid.String(), body, mediaType, resp.Timestamp.Unix(), phoneHint)
@@ -789,11 +805,12 @@ func (app *App) sendMediaInternal(w http.ResponseWriter, r *http.Request, req me
 		Success: true,
 		Message: "Media sent",
 		Data: map[string]interface{}{
-			"message_id": resp.ID,
-			"timestamp":  resp.Timestamp.Unix(),
-			"type":       mediaType,
-			"to_jid":     jid.String(),
-			"self_only":  req.SelfOnly,
+			"message_id":       resp.ID,
+			"timestamp":        resp.Timestamp.Unix(),
+			"type":             mediaType,
+			"to_jid":           jid.String(),
+			"self_only":        effectiveSelfOnly,
+			"forced_self_only": forcedSelfOnly,
 		},
 	})
 }
@@ -1421,6 +1438,11 @@ func (app *App) handleSendGroupMessage(w http.ResponseWriter, r *http.Request) {
 	client, connected := s.Client()
 	if !connected {
 		writeJSON(w, http.StatusBadRequest, APIResponse{Success: false, Message: "WhatsApp not connected"})
+		return
+	}
+	if isInternalSelfOnlyContent(req.Message) {
+		fmt.Printf("[SELF-ONLY-BLOCKED][%s] refused to send internal agent message to group %s\n", s.AgentCode, req.GroupJID)
+		writeJSON(w, http.StatusForbidden, APIResponse{Success: false, Message: "self_only blocked: internal agent message cannot be sent to a group"})
 		return
 	}
 	jid, err := types.ParseJID(req.GroupJID)

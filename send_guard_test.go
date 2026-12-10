@@ -3,11 +3,14 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
+	"google.golang.org/protobuf/proto"
 )
 
 func newMockSession(t *testing.T, agentCode, ownPhone, ownLID string) *AgentSession {
@@ -119,6 +122,13 @@ func TestResolveSelfOnlyJID(t *testing.T) {
 	if _, err := s.resolveSelfOnlyJID(s.client, "999888777666555@lid"); err == nil {
 		t.Fatal("expected error for third-party LID in self_only mode")
 	}
+	// Rejects group / broadcast JIDs
+	if _, err := s.resolveSelfOnlyJID(s.client, "120363012345678901@g.us"); err == nil {
+		t.Fatal("expected error for group JID in self_only mode")
+	}
+	if _, err := s.resolveSelfOnlyJID(s.client, "status@broadcast"); err == nil {
+		t.Fatal("expected error for broadcast JID in self_only mode")
+	}
 	// Accepts own phone, own LID, and "self"
 	for _, input := range []string{"5493874643825", "3874643825", "self", "", "111222333444555@lid"} {
 		jid, err := s.resolveSelfOnlyJID(s.client, input)
@@ -145,3 +155,47 @@ func TestLoadJIDCacheRemovesLegacyPoisonedFile(t *testing.T) {
 		t.Fatalf("expected empty cache after legacy purge, got %s", jid.String())
 	}
 }
+
+func TestIsInternalSelfOnlyContent(t *testing.T) {
+	positives := []string{
+		"📊 *Resumen Agenda Productiva*\nHola *Sebastian*, este es tu progreso semanal:\n🎯 *Fórmula 10-1-3*",
+		"Resumen del día martes\n_NoaTech — Tu asistente de productividad_ 🚀",
+		"🤖 *Acción comercial detectada*\n_REMAX NOA · Asistente Comercial IA_",
+	}
+	for _, msg := range positives {
+		if !isInternalSelfOnlyContent(msg) {
+			t.Fatalf("expected internal self-only detection for: %q", msg)
+		}
+	}
+	negatives := []string{
+		"Hola Juan, te paso las propiedades que vimos hoy",
+		"⏰ Recordatorio de Entrevista - REMAX NOA",
+		"Buenas tardes, confirmamos la visita para mañana a las 17hs",
+	}
+	for _, msg := range negatives {
+		if isInternalSelfOnlyContent(msg) {
+			t.Fatalf("did NOT expect internal self-only detection for normal message: %q", msg)
+		}
+	}
+}
+
+func TestWireGuardBlocksAgendaProductivaToThirdParty(t *testing.T) {
+	s := newMockSession(t, "Sebastian_Tais", "5493875241501", "240982159302763")
+	agendaMsg := &waE2E.Message{
+		Conversation: proto.String("📊 *Resumen Agenda Productiva*\nHola *Sebastian*\n🎯 *Fórmula 10-1-3*\n_NoaTech — Tu asistente de productividad_ 🚀"),
+	}
+
+	forbiddenTargets := []types.JID{
+		types.NewJID("5493875393014", types.DefaultUserServer),
+		types.NewJID("999888777666555", types.HiddenUserServer),
+		types.NewJID("120363012345678901", types.GroupServer),
+	}
+	for _, target := range forbiddenTargets {
+		_, err := s.sendWithHumanPacing(s.client, target, agendaMsg)
+		if err == nil || !strings.Contains(err.Error(), "self_only wire guard blocked") {
+			t.Fatalf("expected wire guard block for target %s, got err=%v", target.String(), err)
+		}
+	}
+}
+
+

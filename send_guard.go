@@ -88,10 +88,120 @@ func ownIdentityFromClient(client *whatsmeow.Client) (ownPhone string, ownPN typ
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		if lid, err := client.Store.LIDs.GetLIDForPN(ctx, ownPN); err == nil && !lid.IsEmpty() {
-			ownLID = normalizeLIDJID(lid.ToNonAD())
+			candidate := normalizeLIDJID(lid.ToNonAD())
+			// Verificación cruzada inversa: confirmar que ese LID corresponde al propio teléfono.
+			if pnBack, err2 := client.Store.LIDs.GetPNForLID(ctx, candidate); err2 == nil && !pnBack.IsEmpty() && !samePhoneNumber(ownPhone, pnBack.User) {
+				fmt.Printf("[SELF-GUARD] discarded inconsistent own LID lookup ownPhone=%s lid=%s pnBack=%s\n", ownPhone, candidate.String(), pnBack.User)
+			} else {
+				ownLID = candidate
+			}
 		}
 	}
 	return ownPhone, ownPN, ownLID
+}
+
+func normalizeForGuard(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if s == "" {
+		return ""
+	}
+	replacer := strings.NewReplacer(
+		"á", "a", "à", "a", "ä", "a", "â", "a",
+		"é", "e", "è", "e", "ë", "e", "ê", "e",
+		"í", "i", "ì", "i", "ï", "i", "î", "i",
+		"ó", "o", "ò", "o", "ö", "o", "ô", "o",
+		"ú", "u", "ù", "u", "ü", "u", "û", "u",
+		"ñ", "n",
+		"*", " ", "_", " ", "—", "-", "–", "-",
+	)
+	return strings.Join(strings.Fields(replacer.Replace(s)), " ")
+}
+
+// isInternalSelfOnlyContent detecta mensajes internos del CRM (Agenda Productiva,
+// Fórmula 10-1-3, Asistente de Productividad, Acciones Comerciales IA) que NUNCA
+// pueden enviarse a un tercero o grupo: solo al chat propio del agente.
+func isInternalSelfOnlyContent(text string) bool {
+	norm := normalizeForGuard(text)
+	if norm == "" {
+		return false
+	}
+	markers := []string{
+		"resumen agenda productiva",
+		"formula 10-1-3",
+		"tu asistente de productividad",
+		"noatech - tu asistente de productividad",
+		"accion comercial detectada",
+		"asistente comercial ia",
+	}
+	for _, m := range markers {
+		if strings.Contains(norm, m) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractMessageTextForGuard(msg *waE2E.Message) string {
+	if msg == nil {
+		return ""
+	}
+	var parts []string
+	if v := strings.TrimSpace(msg.GetConversation()); v != "" {
+		parts = append(parts, v)
+	}
+	if ext := msg.GetExtendedTextMessage(); ext != nil {
+		if v := strings.TrimSpace(ext.GetText()); v != "" {
+			parts = append(parts, v)
+		}
+	}
+	if img := msg.GetImageMessage(); img != nil {
+		if v := strings.TrimSpace(img.GetCaption()); v != "" {
+			parts = append(parts, v)
+		}
+	}
+	if vid := msg.GetVideoMessage(); vid != nil {
+		if v := strings.TrimSpace(vid.GetCaption()); v != "" {
+			parts = append(parts, v)
+		}
+	}
+	if doc := msg.GetDocumentMessage(); doc != nil {
+		if v := strings.TrimSpace(doc.GetCaption()); v != "" {
+			parts = append(parts, v)
+		}
+	}
+	if poll := msg.GetPollCreationMessage(); poll != nil {
+		if v := strings.TrimSpace(poll.GetName()); v != "" {
+			parts = append(parts, v)
+		}
+	}
+	if poll3 := msg.GetPollCreationMessageV3(); poll3 != nil {
+		if v := strings.TrimSpace(poll3.GetName()); v != "" {
+			parts = append(parts, v)
+		}
+	}
+	if inter := msg.GetInteractiveMessage(); inter != nil {
+		if body := inter.GetBody(); body != nil {
+			if v := strings.TrimSpace(body.GetText()); v != "" {
+				parts = append(parts, v)
+			}
+		}
+		if footer := inter.GetFooter(); footer != nil {
+			if v := strings.TrimSpace(footer.GetText()); v != "" {
+				parts = append(parts, v)
+			}
+		}
+	}
+	if wrapped := msg.GetDocumentWithCaptionMessage(); wrapped != nil && wrapped.GetMessage() != nil {
+		if v := extractMessageTextForGuard(wrapped.GetMessage()); v != "" {
+			parts = append(parts, v)
+		}
+	}
+	if wrapped := msg.GetViewOnceMessageV2Extension(); wrapped != nil && wrapped.GetMessage() != nil {
+		if v := extractMessageTextForGuard(wrapped.GetMessage()); v != "" {
+			parts = append(parts, v)
+		}
+	}
+	return strings.Join(parts, "\n")
 }
 
 func isOwnPhoneForClient(client *whatsmeow.Client, phone string) bool {
@@ -203,6 +313,9 @@ func (s *AgentSession) resolveSelfOnlyJID(client *whatsmeow.Client, reqPhone str
 	if trimmed != "" && !strings.EqualFold(trimmed, "self") {
 		if strings.Contains(trimmed, "@") {
 			parsed := parseJID(trimmed)
+			if parsed.IsEmpty() || (parsed.Server != types.DefaultUserServer && parsed.Server != types.HiddenUserServer) {
+				return types.EmptyJID, fmt.Errorf("self_only blocked: invalid/non-personal jid %s for agent %s", trimmed, s.AgentCode)
+			}
 			if !isOwnJIDForClient(client, parsed) {
 				return types.EmptyJID, fmt.Errorf("self_only blocked: jid %s does not belong to agent %s (%s)", parsed.String(), s.AgentCode, ownPhone)
 			}
@@ -211,7 +324,7 @@ func (s *AgentSession) resolveSelfOnlyJID(client *whatsmeow.Client, reqPhone str
 		}
 	}
 	target := selfChatJIDFromClient(client)
-	if target.IsEmpty() || !isOwnJIDForClient(client, target) {
+	if target.IsEmpty() || (target.Server != types.DefaultUserServer && target.Server != types.HiddenUserServer) || !isOwnJIDForClient(client, target) {
 		return types.EmptyJID, fmt.Errorf("self_only blocked: unable to verify own self-chat JID for %s", s.AgentCode)
 	}
 	return target, nil
@@ -611,6 +724,20 @@ func (s *AgentSession) sendWithHumanPacing(
 	msg *waE2E.Message,
 	extra ...whatsmeow.SendRequestExtra,
 ) (whatsmeow.SendResponse, error) {
+	// Candado físico final (wire-level): NUNCA transmitir un mensaje interno de productividad
+	// (ej. Agenda Productiva / Fórmula 10-1-3) a ningún JID que no sea la propia línea conectada.
+	if guardText := extractMessageTextForGuard(msg); isInternalSelfOnlyContent(guardText) {
+		if !isOwnJIDForClient(client, jid) {
+			agentCode := "unknown"
+			if s != nil && s.AgentCode != "" {
+				agentCode = s.AgentCode
+			}
+			errMsg := fmt.Sprintf("self_only wire guard blocked internal message to non-self JID %s on agent %s", jid.String(), agentCode)
+			fmt.Printf("[WIRE-GUARD-BLOCKED][%s] %s\n", agentCode, errMsg)
+			return whatsmeow.SendResponse{}, fmt.Errorf("%s", errMsg)
+		}
+	}
+
 	ctx := context.Background()
 	_ = client.SendChatPresence(ctx, jid, types.ChatPresenceComposing, types.ChatPresenceMediaText)
 	time.Sleep(typingDelayForMessage(msg))
