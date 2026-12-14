@@ -158,7 +158,7 @@ func main() {
 			Success: true,
 			Message: "WhatsApp API Service - Multi-session",
 			Data: map[string]interface{}{
-				"version": "2.0.0",
+				"version": "2.1.0",
 				"multi_session": true,
 				"endpoints": []string{
 					"/api/status",
