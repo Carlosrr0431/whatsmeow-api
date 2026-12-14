@@ -80,6 +80,12 @@ func TestEventsStoreArchiveAndOutboxFlush(t *testing.T) {
 	if len(archived) != 2 || archived[0].ID != "m1" || archived[1].ID != "m2" {
 		t.Fatalf("unexpected archived messages: %+v (err=%v)", archived, err)
 	}
+	if byID, ok := es.GetArchivedMessageByID("TestAgent", "m1"); !ok || byID.Body != "hola" {
+		t.Fatalf("GetArchivedMessageByID failed: ok=%v msg=%+v", ok, byID)
+	}
+	if _, ok := es.GetArchivedMessageByID("TestAgent", "missing"); ok {
+		t.Fatal("expected missing archived message not found")
+	}
 
 	var calls int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

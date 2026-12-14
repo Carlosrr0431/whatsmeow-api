@@ -1211,6 +1211,15 @@ func (app *App) handleDownloadMedia(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if !ok && app.manager != nil && app.manager.eventsStore != nil {
+		if evt, found := app.manager.eventsStore.GetArchivedMessageByID(code, id); found {
+			if rebuilt := messageEventToProto(evt); rebuilt != nil {
+				raw = rebuilt
+				ok = true
+				fmt.Printf("[MEDIA][%s] id=%s fallback=message_archive type=%s\n", code, id, evt.Type)
+			}
+		}
+	}
 	if !ok {
 		writeJSON(w, http.StatusNotFound, APIResponse{Success: false, Message: "Media not found or expired from cache"})
 		return
@@ -1221,9 +1230,10 @@ func (app *App) handleDownloadMedia(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	var (
-		data []byte
-		mime string
-		err  error
+		data     []byte
+		mime     string
+		fileName string
+		err      error
 	)
 
 	switch {
@@ -1243,6 +1253,7 @@ func (app *App) handleDownloadMedia(w http.ResponseWriter, r *http.Request) {
 		dm := unwrapped.GetDocumentMessage()
 		data, err = client.Download(ctx, dm)
 		mime = dm.GetMimetype()
+		fileName = dm.GetFileName()
 	case unwrapped.GetStickerMessage() != nil:
 		sm := unwrapped.GetStickerMessage()
 		data, err = client.Download(ctx, sm)
@@ -1273,6 +1284,10 @@ func (app *App) handleDownloadMedia(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", mime)
+	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(data)))
+	if cleanName := strings.TrimSpace(strings.NewReplacer("\r", "", "\n", "").Replace(fileName)); cleanName != "" {
+		w.Header().Set("X-Media-Filename", cleanName)
+	}
 	w.Header().Set("Cache-Control", "private, max-age=3600")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)

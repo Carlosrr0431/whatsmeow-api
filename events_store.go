@@ -332,6 +332,25 @@ func (es *EventsStore) GetArchivedMessages(agentCode string, sinceUnix int64, li
 	return desc, nil
 }
 
+func (es *EventsStore) GetArchivedMessageByID(agentCode, msgID string) (MessageEvent, bool) {
+	var msg MessageEvent
+	if es == nil || es.db == nil || agentCode == "" || msgID == "" {
+		return msg, false
+	}
+	var raw []byte
+	err := es.db.QueryRow(
+		`SELECT payload_json FROM message_archive WHERE agent_code = ? AND msg_id = ? LIMIT 1`,
+		agentCode, msgID,
+	).Scan(&raw)
+	if err != nil || len(raw) == 0 {
+		return msg, false
+	}
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		return msg, false
+	}
+	return msg, true
+}
+
 func (es *EventsStore) EnqueueWebhook(agentCode, event, url, secret string, payload []byte, lastErr string) error {
 	if es == nil || es.db == nil || len(payload) == 0 || url == "" {
 		return nil
