@@ -248,6 +248,9 @@ func newClientLogger(agentCode string) waLog.Logger {
 func configureWhatsAppClient(client *whatsmeow.Client) {
 	client.EnableAutoReconnect = true
 	client.InitialAutoReconnect = true
+	// Fuerza recibos de entrega activos (doble tilde gris ✓✓) aunque el teléfono físico
+	// esté apagado/sin internet (p. ej. RRHH_NOA y RRHH_JUJUY), sin marcar presencia "En línea".
+	client.SetForceActiveDeliveryReceipts(true)
 }
 
 func (sm *SessionManager) initSession(agentCode, webhookURL, webhookSecret string) (*AgentSession, error) {
@@ -417,6 +420,21 @@ func (sm *SessionManager) DisconnectAll() {
 	fmt.Println("[SESSIONS] All WhatsApp clients disconnected")
 }
 
+func priorityRankForAgent(code string) int {
+	switch code {
+	case "RRHH_NOA":
+		return 0
+	case "RRHH_JUJUY":
+		return 1
+	case "Remax_Oficina":
+		return 2
+	case "Carlos_RR":
+		return 3
+	default:
+		return 10
+	}
+}
+
 func (sm *SessionManager) sortedAgentCodes() []string {
 	sm.mu.RLock()
 	codes := make([]string, 0, len(sm.registry.Agents))
@@ -424,7 +442,13 @@ func (sm *SessionManager) sortedAgentCodes() []string {
 		codes = append(codes, code)
 	}
 	sm.mu.RUnlock()
-	sort.Strings(codes)
+	sort.Slice(codes, func(i, j int) bool {
+		pi, pj := priorityRankForAgent(codes[i]), priorityRankForAgent(codes[j])
+		if pi != pj {
+			return pi < pj
+		}
+		return codes[i] < codes[j]
+	})
 	return codes
 }
 

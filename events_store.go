@@ -16,8 +16,8 @@ import (
 )
 
 const (
-	outboxPollInterval   = 15 * time.Second
-	outboxBatchSize      = 25
+	outboxPollInterval   = 8 * time.Second
+	outboxBatchSize      = 50
 	outboxMaxAttempts    = 50
 	maxOutboxPendingRows = 100000
 	archiveFlushInterval = 500 * time.Millisecond
@@ -147,6 +147,12 @@ func NewEventsStore(dataDir string, manager *SessionManager) (*EventsStore, erro
 	if _, err := db.Exec(schema); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("init events_store schema: %w", err)
+	}
+
+	if res, err := db.Exec(`DELETE FROM webhook_outbox WHERE instr(CAST(payload AS TEXT), '"is_history_sync":true') > 0`); err == nil {
+		if purged, _ := res.RowsAffected(); purged > 0 {
+			fmt.Printf("[WEBHOOK-OUTBOX] descartados %d webhooks de HistorySync acumulados\n", purged)
+		}
 	}
 
 	es := &EventsStore{
@@ -330,6 +336,9 @@ func (es *EventsStore) EnqueueWebhook(agentCode, event, url, secret string, payl
 	if es == nil || es.db == nil || len(payload) == 0 || url == "" {
 		return nil
 	}
+	if bytes.Contains(payload, []byte(`"is_history_sync":true`)) {
+		return nil
+	}
 	var count int
 	if err := es.db.QueryRow(`SELECT COUNT(*) FROM webhook_outbox`).Scan(&count); err == nil && count >= maxOutboxPendingRows {
 		_, _ = es.db.Exec(`DELETE FROM webhook_outbox WHERE id IN (SELECT id FROM webhook_outbox ORDER BY id ASC LIMIT 1000)`)
@@ -382,7 +391,7 @@ func (es *EventsStore) ProcessOutboxBatch(ctx context.Context, limit int) (sent,
 		`SELECT id, agent_code, event, url, secret, payload, attempts, next_retry_at, created_at, last_error
 		 FROM webhook_outbox
 		 WHERE next_retry_at <= ?
-		 ORDER BY next_retry_at ASC, id ASC
+		 ORDER BY CASE WHEN agent_code IN ('RRHH_NOA', 'RRHH_JUJUY', 'Carlos_RR') THEN 0 ELSE 1 END ASC, id ASC
 		 LIMIT ?`,
 		now, limit,
 	)
