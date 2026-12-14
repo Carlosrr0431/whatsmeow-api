@@ -2479,17 +2479,6 @@ func messageEventToProto(evt MessageEvent) *waE2E.Message {
 			FileLength:    proto.Uint64(evt.FileLength),
 			FileName:      proto.String(evt.FileName),
 		}
-	case "sticker":
-		msg.StickerMessage = &waE2E.StickerMessage{
-			URL:           proto.String(evt.MediaURL),
-			Mimetype:      proto.String(evt.Mimetype),
-			MediaKey:      mk,
-			DirectPath:    proto.String(evt.DirectPath),
-			FileEncSHA256: fe,
-			FileSHA256:    fs,
-			FileLength:    proto.Uint64(evt.FileLength),
-			IsAnimated:    proto.Bool(evt.IsAnimatedSticker),
-		}
 	default:
 		return nil
 	}
