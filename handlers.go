@@ -89,6 +89,30 @@ func (app *App) sessionFromRequest(w http.ResponseWriter, r *http.Request, bodyA
 	return s, true
 }
 
+func statusDataFromInfo(info SessionStatusInfo) map[string]interface{} {
+	data := map[string]interface{}{
+		"status":      info.Status,
+		"connected":   info.Connected,
+		"phone":       info.Phone,
+		"has_session": info.HasSession,
+		"agent_code":  info.AgentCode,
+		"webhook_url": info.WebhookURL,
+	}
+	if info.PasskeyRequired {
+		data["passkey_required"] = true
+	}
+	if info.PasskeyCode != "" {
+		data["passkey_code"] = info.PasskeyCode
+		data["passkey_skip_handoff"] = info.PasskeySkipUX
+	} else if info.PasskeySkipUX {
+		data["passkey_skip_handoff"] = true
+	}
+	if info.PasskeyError != "" {
+		data["passkey_error"] = info.PasskeyError
+	}
+	return data
+}
+
 func (app *App) handleStatus(w http.ResponseWriter, r *http.Request) {
 	code := agentCodeFromQuery(r)
 	if code == "" {
@@ -108,17 +132,9 @@ func (app *App) handleStatus(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, APIResponse{Success: false, Message: "Session not found"})
 		return
 	}
-	info := s.StatusInfo()
 	writeJSON(w, http.StatusOK, APIResponse{
 		Success: true,
-		Data: map[string]interface{}{
-			"status":      info.Status,
-			"connected":   info.Connected,
-			"phone":       info.Phone,
-			"has_session": info.HasSession,
-			"agent_code":  info.AgentCode,
-			"webhook_url": info.WebhookURL,
-		},
+		Data:    statusDataFromInfo(s.StatusInfo()),
 	})
 }
 
@@ -169,25 +185,41 @@ func (app *App) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 
 	msg := "Reconnecting with existing session"
-	data := map[string]interface{}{"needs_qr": needsQR}
+	data := map[string]interface{}{"needs_qr": needsQR, "agent_code": req.AgentCode}
 	if needsQR {
-		msg = "QR code generated. Use GET /api/session/qr?agent_code=" + req.AgentCode
-		// Connect returns before the first QR event; wait briefly so the CRM can show it without polling.
-		var qr string
-		for i := 0; i < 40; i++ {
-			qr = s.GetQR()
+		postInfo := s.StatusInfo()
+		if postInfo.PasskeyRequired || postInfo.PasskeyCode != "" {
+			msg = "WhatsApp solicitó llave de acceso para completar la vinculación"
+			data["passkey_required"] = postInfo.PasskeyRequired
+			if postInfo.PasskeyCode != "" {
+				data["passkey_code"] = postInfo.PasskeyCode
+				data["passkey_skip_handoff"] = postInfo.PasskeySkipUX
+			}
+		} else {
+			msg = "QR code generated. Use GET /api/session/qr?agent_code=" + req.AgentCode
+			// Connect returns before the first QR event; wait briefly so the CRM can show it without polling.
+			var qr string
+			for i := 0; i < 40; i++ {
+				qr = s.GetQR()
+				if qr != "" {
+					break
+				}
+				if st := s.StatusInfo(); st.PasskeyRequired || st.PasskeyCode != "" {
+					data["passkey_required"] = st.PasskeyRequired
+					if st.PasskeyCode != "" {
+						data["passkey_code"] = st.PasskeyCode
+					}
+					break
+				}
+				time.Sleep(250 * time.Millisecond)
+			}
 			if qr != "" {
-				break
+				data["qr_code"] = qr
+				if png, encErr := qrcode.Encode(qr, qrcode.Medium, 512); encErr == nil {
+					data["qr_image"] = "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)
+				}
+				data["expires_in"] = "60s"
 			}
-			time.Sleep(250 * time.Millisecond)
-		}
-		if qr != "" {
-			data["qr_code"] = qr
-			if png, encErr := qrcode.Encode(qr, qrcode.Medium, 512); encErr == nil {
-				data["qr_image"] = "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)
-			}
-			data["expires_in"] = "60s"
-			data["agent_code"] = req.AgentCode
 		}
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: msg, Data: data})
@@ -308,6 +340,15 @@ func (app *App) handlePasskeyOptions(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if errors.Is(err, errPasskeySinSocket) {
+		fmt.Printf("… [%s] passkey sin socket activo: %v\n", code, err)
+		writeJSON(w, http.StatusConflict, APIResponse{
+			Success: false,
+			Message: "La sesión de vinculación venció o aún no abrió. Generá un nuevo QR o código y volvé a intentar.",
+			Data:    map[string]interface{}{"passkey": false, "expired": true, "agent_code": code},
+		})
+		return
+	}
 	if err != nil {
 		fmt.Printf("… [%s] sin llave, sigue el QR: %v\n", code, err)
 		writeJSON(w, http.StatusOK, APIResponse{
@@ -375,7 +416,15 @@ func (app *App) handlePasskeyResponse(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	passkeyCode, skip, ready := s.WaitPasskeyOutcome(8 * time.Second)
+	passkeyCode, skip, ready, passkeyErr := s.WaitPasskeyOutcome(8 * time.Second)
+	if passkeyErr != "" {
+		writeJSON(w, http.StatusConflict, APIResponse{
+			Success: false,
+			Message: "WhatsApp rechazó la llave de acceso (" + passkeyErr + "). Pedí una llave nueva o regenerá el QR.",
+			Data:    map[string]interface{}{"retry": true, "error": passkeyErr, "agent_code": code},
+		})
+		return
+	}
 	statusInfo := s.StatusInfo()
 	data := map[string]interface{}{
 		"agent_code": code,
@@ -395,26 +444,6 @@ func (app *App) handlePasskeyResponse(w http.ResponseWriter, r *http.Request) {
 		msg = "WhatsApp confirmó la llave. El vínculo sigue solo."
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: msg, Data: data})
-}
-
-func (app *App) passkeySession(w http.ResponseWriter, r *http.Request) (string, *AgentSession, bool) {
-	var req struct {
-		AgentCode string `json:"agent_code"`
-	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
-	if req.AgentCode == "" {
-		req.AgentCode = agentCodeFromQuery(r)
-	}
-	if req.AgentCode == "" {
-		writeJSON(w, http.StatusBadRequest, APIResponse{Success: false, Message: "agent_code is required"})
-		return "", nil, false
-	}
-	s, ok := app.manager.GetSession(req.AgentCode)
-	if !ok {
-		writeJSON(w, http.StatusNotFound, APIResponse{Success: false, Message: "Session not found"})
-		return "", nil, false
-	}
-	return req.AgentCode, s, true
 }
 
 func (app *App) passkeySessionFromBody(w http.ResponseWriter, r *http.Request, body []byte) (string, *AgentSession, bool) {

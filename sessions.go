@@ -57,10 +57,13 @@ type AgentSession struct {
 	WebhookURL    string
 	WebhookSecret string
 
-	container *sqlstore.Container
-	client    *whatsmeow.Client
-	qrCode    string
-	qrGen     uint64
+	container    *sqlstore.Container
+	client       *whatsmeow.Client
+	qrCode       string
+	qrGen        uint64
+	qrStop       chan struct{}
+	qrRotateAdv  chan *events.RotateADVSecret
+	passkeyTimer *time.Timer
 	// Llave de un solo uso. No se guarda en disco ni en Supabase.
 	passkeyPubKey *types.WebAuthnPublicKey
 	passkeyReqAt  time.Time
@@ -579,7 +582,7 @@ func (s *AgentSession) StatusInfo() SessionStatusInfo {
 		info.Status = "need_scan"
 	} else if s.client != nil {
 		info.Status = "need_scan"
-	} else {
+	} else if s.container != nil {
 		deviceStore, err := s.container.GetFirstDevice(context.Background())
 		if err == nil && deviceStore.ID != nil {
 			info.HasSession = true
@@ -588,11 +591,15 @@ func (s *AgentSession) StatusInfo() SessionStatusInfo {
 		} else {
 			info.Status = "logged_out"
 		}
+	} else {
+		info.Status = "logged_out"
 	}
 	if !loggedIn && liveWS {
 		info.PasskeyRequired = s.passkeyRequestLiveLocked()
 		info.PasskeyCode = s.passkeyCode
 		info.PasskeySkipUX = s.passkeySkip
+	}
+	if !loggedIn && s.passkeyErr != "" {
 		info.PasskeyError = s.passkeyErr
 	}
 	return info
@@ -772,6 +779,24 @@ func (s *AgentSession) eventHandler(evt interface{}) {
 	case *events.Connected:
 		s.handleConnected()
 
+	case *events.QR:
+		s.mu.Lock()
+		if !s.isLoggedInLocked() && s.client != nil {
+			s.startQREmitterLocked(s.qrGen, v.Codes)
+		}
+		s.mu.Unlock()
+
+	case *events.RotateADVSecret:
+		s.mu.RLock()
+		rotCh := s.qrRotateAdv
+		s.mu.RUnlock()
+		if rotCh != nil {
+			select {
+			case rotCh <- v:
+			default:
+			}
+		}
+
 	case *events.PairPasskeyRequest:
 		s.mu.Lock()
 		s.passkeyPubKey = v.PublicKey
@@ -780,6 +805,9 @@ func (s *AgentSession) eventHandler(evt interface{}) {
 		s.passkeySkip = false
 		s.passkeyReady = false
 		s.passkeyErr = ""
+		s.qrCode = ""
+		s.stopQREmitterLocked()
+		s.startPasskeyDeadlineLocked(s.qrGen, passkeyRequestTTL)
 		s.mu.Unlock()
 		rpID := ""
 		if v.PublicKey != nil {
@@ -794,8 +822,8 @@ func (s *AgentSession) eventHandler(evt interface{}) {
 		}
 
 	case *events.PairPasskeyConfirmation:
-		// SkipHandoffUX true: el canal QR de whatsmeow confirma solo.
-		// false: hay que llamar SendPasskeyConfirmation.
+		// Como ya no usamos GetQRChannel, esta rama confirma tanto SkipHandoffUX=true como false
+		// una sola vez y expone el código XXXX-XXXX si corresponde.
 		s.mu.Lock()
 		s.passkeyPubKey = nil
 		s.passkeyReqAt = time.Time{}
@@ -803,10 +831,13 @@ func (s *AgentSession) eventHandler(evt interface{}) {
 		s.passkeyCode = v.Code
 		s.passkeySkip = v.SkipHandoffUX
 		s.passkeyReady = true
+		s.stopQREmitterLocked()
+		s.startPasskeyDeadlineLocked(s.qrGen, 2*time.Minute)
 		client := s.client
+		qrGen := s.qrGen
 		s.mu.Unlock()
 		fmt.Printf("… [%s] passkey confirmation skip=%v code=%s\n", s.AgentCode, v.SkipHandoffUX, v.Code)
-		if v.SkipHandoffUX || client == nil {
+		if client == nil {
 			return
 		}
 		go func() {
@@ -814,6 +845,12 @@ func (s *AgentSession) eventHandler(evt interface{}) {
 			defer cancel()
 			if err := client.SendPasskeyConfirmation(ctx); err != nil {
 				fmt.Printf("✗ [%s] SendPasskeyConfirmation: %v\n", s.AgentCode, err)
+				s.mu.Lock()
+				if s.qrGen == qrGen && !s.isLoggedInLocked() {
+					s.passkeyErr = err.Error()
+					s.passkeyReady = false
+				}
+				s.mu.Unlock()
 			}
 		}()
 
@@ -825,6 +862,9 @@ func (s *AgentSession) eventHandler(evt interface{}) {
 		s.mu.Lock()
 		s.passkeyPubKey = nil
 		s.passkeyReqAt = time.Time{}
+		s.passkeyCode = ""
+		s.passkeySkip = false
+		s.passkeyReady = false
 		s.passkeyErr = errMsg
 		s.mu.Unlock()
 		fmt.Printf("✗ [%s] passkey: %v\n", s.AgentCode, v.Error)
@@ -832,6 +872,8 @@ func (s *AgentSession) eventHandler(evt interface{}) {
 	case *events.PairError:
 		s.mu.Lock()
 		s.qrCode = ""
+		s.stopQREmitterLocked()
+		s.stopPasskeyDeadlineLocked()
 		s.clearPairLocked()
 		s.clearPasskeyLocked()
 		s.mu.Unlock()
@@ -851,6 +893,8 @@ func (s *AgentSession) eventHandler(evt interface{}) {
 		// Pairing nuevo: Store.ID ya existe. No toca sesiones ajenas.
 		s.mu.Lock()
 		s.qrCode = ""
+		s.stopQREmitterLocked()
+		s.stopPasskeyDeadlineLocked()
 		s.clearPasskeyLocked()
 		s.clearPairLocked()
 		phone := v.ID.User
@@ -887,6 +931,8 @@ func (s *AgentSession) eventHandler(evt interface{}) {
 		s.nextReconnectAt = time.Time{}
 		s.client = nil
 		s.qrCode = ""
+		s.stopQREmitterLocked()
+		s.stopPasskeyDeadlineLocked()
 		s.clearPairLocked()
 		s.clearPasskeyLocked()
 		s.mu.Unlock()
@@ -1138,6 +1184,15 @@ func (s *AgentSession) handleDisconnected() {
 
 	s.mu.Lock()
 	s.markDisconnectedLocked()
+	if !s.isLoggedInLocked() {
+		s.qrCode = ""
+		s.stopQREmitterLocked()
+		s.stopPasskeyDeadlineLocked()
+		s.clearPairLocked()
+		s.passkeyPubKey = nil
+		s.passkeyReqAt = time.Time{}
+		s.passkeyReady = false
+	}
 	s.mu.Unlock()
 
 	delay := time.Duration(sessionStatusDebounceSec) * time.Second
@@ -1204,6 +1259,8 @@ func (s *AgentSession) handleConnected() {
 	s.lastConnectedAt = time.Now()
 	s.resetReconnectStateLocked()
 	s.qrCode = ""
+	s.stopQREmitterLocked()
+	s.stopPasskeyDeadlineLocked()
 	s.clearPairLocked()
 	s.clearPasskeyLocked()
 	phone := s.client.Store.ID.User
@@ -1392,9 +1449,9 @@ func (s *AgentSession) connect(fromPair bool) (needsQR bool, err error) {
 		return false, s.connectExisting()
 	}
 
-	// /pair en curso, código vigente o llave de acceso pendiente: no recrear el socket.
+	// /pair en curso, código vigente o llave de acceso pendiente/en confirmación: no recrear el socket.
 	codeLive := s.pairCode != "" && time.Now().Before(s.pairExpires)
-	passkeyLive := s.passkeyRequestLiveLocked()
+	passkeyLive := s.passkeyRequestLiveLocked() || s.passkeyReady
 	if !fromPair && s.client != nil && s.client.IsConnected() && (s.pairBusy || codeLive || passkeyLive) {
 		s.mu.Unlock()
 		return true, nil
@@ -1406,7 +1463,8 @@ func (s *AgentSession) connect(fromPair bool) (needsQR bool, err error) {
 
 	// El socket viejo puede emitir timeout después del reemplazo. Esa generación se ignora.
 	s.qrGen++
-	qrGen := s.qrGen
+	s.stopQREmitterLocked()
+	s.stopPasskeyDeadlineLocked()
 	s.clearPasskeyLocked()
 	if s.client != nil {
 		s.client.Disconnect()
@@ -1427,7 +1485,6 @@ func (s *AgentSession) connect(fromPair bool) (needsQR bool, err error) {
 	s.client = client
 
 	if client.Store.ID == nil {
-		qrChan, _ := client.GetQRChannel(context.Background())
 		err = client.Connect()
 		if err != nil {
 			s.mu.Unlock()
@@ -1435,44 +1492,8 @@ func (s *AgentSession) connect(fromPair bool) (needsQR bool, err error) {
 		}
 		s.pairCode = ""
 		s.pairPhone = ""
-		// 60s del primer QR + 20s × 5. Después whatsmeow cierra el socket.
+		// 60s del primer QR + 20s × 5. Si llega PairPasskeyRequest, el socket se extiende hasta passkeyRequestTTL.
 		s.pairExpires = time.Now().Add(pairSocketLifetime)
-
-		go func() {
-			for evt := range qrChan {
-				qrPayload := ""
-				s.mu.Lock()
-				if qrGen != s.qrGen {
-					s.mu.Unlock()
-					continue
-				}
-				if evt.Event == "code" {
-					s.qrCode = evt.Code
-					qrPayload = evt.Code
-				} else if evt.Event == whatsmeow.QRChannelEventPasskeyRequest {
-					if evt.PasskeyRequest != nil && evt.PasskeyRequest.PublicKey != nil && s.passkeyPubKey == nil {
-						s.passkeyPubKey = evt.PasskeyRequest.PublicKey
-						s.passkeyReqAt = time.Now()
-						s.passkeyErr = ""
-					}
-				} else {
-					s.qrCode = ""
-					if qrEventEndsPairing(evt.Event) {
-						s.clearPairLocked()
-						s.clearPasskeyLocked()
-					}
-				}
-				pairing := s.pairing
-				s.mu.Unlock()
-				// Durante la vinculación por teléfono el QR se ignora: no abrir el modal del CRM.
-				if qrPayload != "" && !pairing {
-					s.dispatchWebhook("session.status", map[string]string{
-						"status":  "need_scan",
-						"qr_code": qrPayload,
-					})
-				}
-			}
-		}()
 		s.mu.Unlock()
 		return true, nil
 	}
@@ -1494,6 +1515,126 @@ const pairSocketLifetime = 160 * time.Second
 
 // Whatsmeow conserva passkeyHandoffKey durante 5 minutos.
 const passkeyRequestTTL = 4*time.Minute + 45*time.Second
+
+func (s *AgentSession) stopQREmitterLocked() {
+	if s.qrStop != nil {
+		close(s.qrStop)
+		s.qrStop = nil
+	}
+	s.qrRotateAdv = nil
+}
+
+func (s *AgentSession) stopPasskeyDeadlineLocked() {
+	if s.passkeyTimer != nil {
+		s.passkeyTimer.Stop()
+		s.passkeyTimer = nil
+	}
+}
+
+// startPasskeyDeadlineLocked mantiene vivo el socket de pairing durante la ventana de passkey
+// (en vez de desconectarlo a los 160s del ciclo QR) y limpia el socket si el usuario abandona.
+func (s *AgentSession) startPasskeyDeadlineLocked(qrGen uint64, d time.Duration) {
+	s.stopPasskeyDeadlineLocked()
+	if d <= 0 {
+		return
+	}
+	s.passkeyTimer = time.AfterFunc(d, func() {
+		s.mu.Lock()
+		if s.qrGen != qrGen || s.isLoggedInLocked() {
+			s.mu.Unlock()
+			return
+		}
+		s.qrCode = ""
+		s.stopQREmitterLocked()
+		s.passkeyTimer = nil
+		s.clearPairLocked()
+		s.clearPasskeyLocked()
+		client := s.client
+		s.mu.Unlock()
+		if client != nil {
+			client.Disconnect()
+		}
+	})
+}
+
+func (s *AgentSession) startQREmitterLocked(qrGen uint64, codes []string) {
+	s.stopQREmitterLocked()
+	if len(codes) == 0 || s.passkeyRequestLiveLocked() || s.passkeyReady {
+		return
+	}
+	list := append([]string(nil), codes...)
+	stop := make(chan struct{})
+	rotCh := make(chan *events.RotateADVSecret, 4)
+	s.qrStop = stop
+	s.qrRotateAdv = rotCh
+	// Primer QR disponible de inmediato para GetQR() y waitPairSocket().
+	s.qrCode = list[0]
+	go s.runQREmitter(qrGen, list, stop, rotCh)
+}
+
+func (s *AgentSession) runQREmitter(qrGen uint64, codes []string, stop <-chan struct{}, rotCh <-chan *events.RotateADVSecret) {
+	for {
+		if len(codes) == 0 {
+			s.mu.Lock()
+			if s.qrGen != qrGen || s.isLoggedInLocked() || s.passkeyRequestLiveLocked() || s.passkeyReady {
+				s.mu.Unlock()
+				return
+			}
+			s.qrCode = ""
+			s.stopQREmitterLocked()
+			s.clearPairLocked()
+			s.clearPasskeyLocked()
+			client := s.client
+			s.mu.Unlock()
+			if client != nil {
+				client.Disconnect()
+			}
+			return
+		}
+
+		timeout := 20 * time.Second
+		if len(codes) == 6 {
+			timeout = 60 * time.Second
+		}
+		nextCode := codes[0]
+		codes = codes[1:]
+
+		s.mu.Lock()
+		if s.qrGen != qrGen || s.isLoggedInLocked() || s.passkeyRequestLiveLocked() || s.passkeyReady {
+			s.mu.Unlock()
+			return
+		}
+		s.qrCode = nextCode
+		pairing := s.pairing
+		s.mu.Unlock()
+
+		// Durante la vinculación por teléfono el QR se ignora: no abrir el modal del CRM.
+		if nextCode != "" && !pairing {
+			s.dispatchWebhook("session.status", map[string]string{
+				"status":  "need_scan",
+				"qr_code": nextCode,
+			})
+		}
+
+		timer := time.NewTimer(timeout)
+		select {
+		case <-timer.C:
+		case <-stop:
+			timer.Stop()
+			return
+		case rot := <-rotCh:
+			timer.Stop()
+			if rot != nil && rot.OldSecret != "" {
+				updated := make([]string, len(codes)+1)
+				updated[0] = strings.Replace(nextCode, rot.OldSecret, rot.NewSecret, 1)
+				for i, c := range codes {
+					updated[i+1] = strings.Replace(c, rot.OldSecret, rot.NewSecret, 1)
+				}
+				codes = updated
+			}
+		}
+	}
+}
 
 func (s *AgentSession) clearPairLocked() {
 	s.pairCode = ""
@@ -1739,6 +1880,9 @@ func (s *AgentSession) RequestPasskeyOptions(ctx context.Context, forceFresh boo
 	s.passkeyPubKey = pub
 	s.passkeyReqAt = time.Now()
 	s.passkeyErr = ""
+	s.qrCode = ""
+	s.stopQREmitterLocked()
+	s.startPasskeyDeadlineLocked(s.qrGen, passkeyRequestTTL)
 	s.mu.Unlock()
 	return pub, false, nil
 }
@@ -1753,6 +1897,9 @@ func (s *AgentSession) SendPasskey(ctx context.Context, resp *types.WebAuthnResp
 	s.passkeySkip = false
 	s.passkeyReady = false
 	s.passkeyErr = ""
+	if !loggedIn && client != nil && client.IsConnected() {
+		s.startPasskeyDeadlineLocked(s.qrGen, 2*time.Minute)
+	}
 	s.mu.Unlock()
 	if loggedIn || client == nil || (client.Store != nil && client.Store.ID != nil) {
 		return errPasskeyYaEmparejada
@@ -1763,18 +1910,24 @@ func (s *AgentSession) SendPasskey(ctx context.Context, resp *types.WebAuthnResp
 	return client.SendPasskeyResponse(ctx, resp)
 }
 
-func (s *AgentSession) WaitPasskeyOutcome(timeout time.Duration) (code string, skip bool, ready bool) {
+func (s *AgentSession) WaitPasskeyOutcome(timeout time.Duration) (code string, skip bool, ready bool, passkeyErr string) {
 	deadline := time.Now().Add(timeout)
 	for {
 		s.mu.RLock()
-		code, skip, ready = s.passkeyCode, s.passkeySkip, s.passkeyReady
+		code, skip, ready, passkeyErr = s.passkeyCode, s.passkeySkip, s.passkeyReady, s.passkeyErr
 		loggedIn := s.isLoggedInLocked()
 		s.mu.RUnlock()
-		if ready || loggedIn {
-			return code, skip, true
+		if loggedIn {
+			return "", false, true, ""
+		}
+		if passkeyErr != "" {
+			return "", false, false, passkeyErr
+		}
+		if ready {
+			return code, skip, true, ""
 		}
 		if time.Now().After(deadline) {
-			return "", false, false
+			return "", false, false, ""
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
@@ -1784,6 +1937,8 @@ func (s *AgentSession) Disconnect() {
 	s.cancelDisconnectNotify()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.stopQREmitterLocked()
+	s.stopPasskeyDeadlineLocked()
 	if s.client != nil {
 		s.client.Disconnect()
 	}
@@ -1806,6 +1961,8 @@ func (s *AgentSession) Logout(ctx context.Context) error {
 	s.reconnectAttempt = 0
 	s.nextReconnectAt = time.Time{}
 	s.qrCode = ""
+	s.stopQREmitterLocked()
+	s.stopPasskeyDeadlineLocked()
 	s.clearPairLocked()
 	s.clearPasskeyLocked()
 	s.mu.Unlock()
