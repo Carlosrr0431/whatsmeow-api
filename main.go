@@ -154,11 +154,18 @@ func main() {
 		writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "ok"})
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			writeJSON(w, http.StatusNotFound, APIResponse{
+				Success: false,
+				Message: "Endpoint not found: " + r.URL.Path,
+			})
+			return
+		}
 		writeJSON(w, http.StatusOK, APIResponse{
 			Success: true,
 			Message: "WhatsApp API Service - Multi-session",
 			Data: map[string]interface{}{
-				"version": "2.1.0",
+				"version": "2.2.0",
 				"multi_session": true,
 				"endpoints": []string{
 					"/api/status",
