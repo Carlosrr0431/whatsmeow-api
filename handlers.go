@@ -1274,6 +1274,10 @@ func (app *App) handleDownloadMedia(w http.ResponseWriter, r *http.Request) {
 		vm := unwrapped.GetVideoMessage()
 		data, err = client.Download(ctx, vm)
 		mime = vm.GetMimetype()
+	case unwrapped.GetPtvMessage() != nil:
+		vm := unwrapped.GetPtvMessage()
+		data, err = client.Download(ctx, vm)
+		mime = vm.GetMimetype()
 	case unwrapped.GetAudioMessage() != nil:
 		am := unwrapped.GetAudioMessage()
 		data, err = client.Download(ctx, am)

@@ -55,6 +55,8 @@ func slimMediaMessage(msg *waE2E.Message) *waE2E.Message {
 		slim.ImageMessage = proto.Clone(u.GetImageMessage()).(*waE2E.ImageMessage)
 	case u.GetVideoMessage() != nil:
 		slim.VideoMessage = proto.Clone(u.GetVideoMessage()).(*waE2E.VideoMessage)
+	case u.GetPtvMessage() != nil:
+		slim.VideoMessage = proto.Clone(u.GetPtvMessage()).(*waE2E.VideoMessage)
 	case u.GetAudioMessage() != nil:
 		slim.AudioMessage = proto.Clone(u.GetAudioMessage()).(*waE2E.AudioMessage)
 	case u.GetDocumentMessage() != nil:

@@ -25,6 +25,7 @@ import (
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 type AgentRegistryEntry struct {
@@ -39,17 +40,22 @@ type SessionRegistry struct {
 }
 
 type SessionStatusInfo struct {
-	AgentCode       string `json:"agent_code"`
-	Status          string `json:"status"`
-	Phone           string `json:"phone"`
-	LID             string `json:"lid,omitempty"`
-	HasSession      bool   `json:"has_session"`
-	WebhookURL      string `json:"webhook_url,omitempty"`
-	Connected       bool   `json:"connected"`
-	PasskeyRequired bool   `json:"passkey_required,omitempty"`
-	PasskeyCode     string `json:"passkey_code,omitempty"`
-	PasskeySkipUX   bool   `json:"passkey_skip_handoff,omitempty"`
-	PasskeyError    string `json:"passkey_error,omitempty"`
+	AgentCode          string `json:"agent_code"`
+	Status             string `json:"status"`
+	Phone              string `json:"phone"`
+	LID                string `json:"lid,omitempty"`
+	HasSession         bool   `json:"has_session"`
+	WebhookURL         string `json:"webhook_url,omitempty"`
+	Connected          bool   `json:"connected"`
+	LastMessageAt      int64  `json:"last_message_at,omitempty"`
+	LastDisconnectAt   int64  `json:"last_disconnect_at,omitempty"`
+	DisconnectCount    int    `json:"disconnect_count,omitempty"`
+	UndecryptableCount int    `json:"undecryptable_count,omitempty"`
+	PDORequestsSent    int    `json:"pdo_requests_sent,omitempty"`
+	PasskeyRequired    bool   `json:"passkey_required,omitempty"`
+	PasskeyCode        string `json:"passkey_code,omitempty"`
+	PasskeySkipUX      bool   `json:"passkey_skip_handoff,omitempty"`
+	PasskeyError       string `json:"passkey_error,omitempty"`
 }
 
 type AgentSession struct {
@@ -100,6 +106,10 @@ type AgentSession struct {
 	nextReconnectAt    time.Time
 	lastDisconnectAt   time.Time
 	lastConnectedAt    time.Time
+	lastMessageAt      time.Time
+	disconnectCount    int
+	undecryptableCount int
+	pdoRequestsSent    int
 	mu                 sync.RWMutex
 
 	manager    *SessionManager
@@ -594,6 +604,15 @@ func (s *AgentSession) StatusInfo() SessionStatusInfo {
 	} else {
 		info.Status = "logged_out"
 	}
+	if !s.lastMessageAt.IsZero() {
+		info.LastMessageAt = s.lastMessageAt.Unix()
+	}
+	if !s.lastDisconnectAt.IsZero() {
+		info.LastDisconnectAt = s.lastDisconnectAt.Unix()
+	}
+	info.DisconnectCount = s.disconnectCount
+	info.UndecryptableCount = s.undecryptableCount
+	info.PDORequestsSent = s.pdoRequestsSent
 	if !loggedIn && liveWS {
 		info.PasskeyRequired = s.passkeyRequestLiveLocked()
 		info.PasskeyCode = s.passkeyCode
@@ -749,6 +768,13 @@ func (s *AgentSession) eventHandler(evt interface{}) {
 			return
 		}
 		msg := s.messageFromEvent(v.Info, v.Message)
+		s.mu.Lock()
+		s.lastMessageAt = time.Now()
+		s.mu.Unlock()
+		if v.UnavailableRequestID != "" {
+			fmt.Printf("[PDO-RECOVERED][%s] id=%s req_id=%s pn=%s type=%s\n",
+				s.AgentCode, msg.ID, v.UnavailableRequestID, msg.SenderPN, msg.Type)
+		}
 		logVerbose("[MSG][%s] from=%s chat=%s pn=%s isFromMe=%v type=%s hasMedia=%v\n",
 			s.AgentCode, msg.From, msg.ChatJID, msg.SenderPN, msg.IsFromMe, msg.Type, msg.HasMedia)
 		if msg.HasMedia && v.Message != nil {
@@ -917,6 +943,22 @@ func (s *AgentSession) eventHandler(evt interface{}) {
 
 	case *events.Disconnected:
 		s.handleDisconnected()
+
+	case *events.KeepAliveTimeout:
+		fmt.Printf("[KEEPALIVE-TIMEOUT][%s] errors=%d last_success=%s\n",
+			s.AgentCode, v.ErrorCount, v.LastSuccess.Format(time.RFC3339))
+
+	case *events.KeepAliveRestored:
+		fmt.Printf("[KEEPALIVE-RESTORED][%s]\n", s.AgentCode)
+
+	case *events.StreamError:
+		fmt.Printf("[STREAM-ERROR][%s] code=%s\n", s.AgentCode, v.Code)
+
+	case *events.ConnectFailure:
+		fmt.Printf("[CONNECT-FAILURE][%s] reason=%v message=%q\n", s.AgentCode, v.Reason, v.Message)
+
+	case *events.ClientOutdated:
+		fmt.Printf("[CLIENT-OUTDATED][%s] whatsmeow client version marcada como desactualizada por WhatsApp\n", s.AgentCode)
 
 	case *events.StreamReplaced:
 		s.handleStreamReplaced()
@@ -1183,6 +1225,7 @@ func (s *AgentSession) handleDisconnected() {
 	}
 
 	s.mu.Lock()
+	s.disconnectCount++
 	s.markDisconnectedLocked()
 	if !s.isLoggedInLocked() {
 		s.qrCode = ""
@@ -2417,12 +2460,14 @@ func (s *AgentSession) enrichJIDs(info types.MessageInfo) (chatJID, senderPN, se
 
 	if chatParsed, err := types.ParseJID(chatJID); err == nil {
 		if resolved, phone := s.resolvePNFromLID(chatParsed); phone != "" {
-			chatJID = resolved.String()
+			chatJID = resolved.ToNonAD().String()
 			if senderPN == "" {
 				senderPN = phone
 			}
-		} else if phone := jidPhoneUser(chatParsed); phone != "" && chatJID == info.Chat.String() {
-			chatJID = chatParsed.String()
+		} else if chatParsed.Server == types.HiddenUserServer {
+			chatJID = normalizeLIDJID(chatParsed).String()
+		} else if chatParsed.Server == types.DefaultUserServer {
+			chatJID = chatParsed.ToNonAD().String()
 		}
 	}
 
@@ -2523,6 +2568,10 @@ func (s *AgentSession) messageFromEvent(info types.MessageInfo, message *waE2E.M
 	extractMessageContent(message, &msg)
 	if msg.Type == "" {
 		msg.Type = "unknown"
+		if fields := describeUnknownProtoFields(message); fields != "" {
+			fmt.Printf("[UNKNOWN-TYPE][%s] id=%s pn=%s fromMe=%v fields=%s\n",
+				s.AgentCode, info.ID, senderPN, info.IsFromMe, fields)
+		}
 	}
 	s.rememberInboundPeer(info, senderPN, chatJID)
 	return msg
@@ -2650,23 +2699,117 @@ func b64(data []byte) string {
 }
 
 func unwrapMessage(msg *waE2E.Message) *waE2E.Message {
+	return unwrapMessageDepth(msg, 0)
+}
+
+func unwrapMessageDepth(msg *waE2E.Message, depth int) *waE2E.Message {
+	if msg == nil || depth >= 8 {
+		return msg
+	}
+	switch {
+	case msg.GetDeviceSentMessage() != nil && msg.GetDeviceSentMessage().GetMessage() != nil:
+		return unwrapMessageDepth(msg.GetDeviceSentMessage().GetMessage(), depth+1)
+	case msg.GetEphemeralMessage() != nil && msg.GetEphemeralMessage().GetMessage() != nil:
+		return unwrapMessageDepth(msg.GetEphemeralMessage().GetMessage(), depth+1)
+	case msg.GetViewOnceMessage() != nil && msg.GetViewOnceMessage().GetMessage() != nil:
+		return unwrapMessageDepth(msg.GetViewOnceMessage().GetMessage(), depth+1)
+	case msg.GetViewOnceMessageV2() != nil && msg.GetViewOnceMessageV2().GetMessage() != nil:
+		return unwrapMessageDepth(msg.GetViewOnceMessageV2().GetMessage(), depth+1)
+	case msg.GetViewOnceMessageV2Extension() != nil && msg.GetViewOnceMessageV2Extension().GetMessage() != nil:
+		return unwrapMessageDepth(msg.GetViewOnceMessageV2Extension().GetMessage(), depth+1)
+	case msg.GetDocumentWithCaptionMessage() != nil && msg.GetDocumentWithCaptionMessage().GetMessage() != nil:
+		return unwrapMessageDepth(msg.GetDocumentWithCaptionMessage().GetMessage(), depth+1)
+	case msg.GetEditedMessage() != nil && msg.GetEditedMessage().GetMessage() != nil:
+		return unwrapMessageDepth(msg.GetEditedMessage().GetMessage(), depth+1)
+	case msg.GetLottieStickerMessage() != nil && msg.GetLottieStickerMessage().GetMessage() != nil:
+		return unwrapMessageDepth(msg.GetLottieStickerMessage().GetMessage(), depth+1)
+	case msg.GetAssociatedChildMessage() != nil && msg.GetAssociatedChildMessage().GetMessage() != nil:
+		return unwrapMessageDepth(msg.GetAssociatedChildMessage().GetMessage(), depth+1)
+	case msg.GetBotInvokeMessage() != nil && msg.GetBotInvokeMessage().GetMessage() != nil:
+		return unwrapMessageDepth(msg.GetBotInvokeMessage().GetMessage(), depth+1)
+	case msg.GetGroupMentionedMessage() != nil && msg.GetGroupMentionedMessage().GetMessage() != nil:
+		return unwrapMessageDepth(msg.GetGroupMentionedMessage().GetMessage(), depth+1)
+	case msg.GetPollCreationMessageV4() != nil && msg.GetPollCreationMessageV4().GetMessage() != nil:
+		return unwrapMessageDepth(msg.GetPollCreationMessageV4().GetMessage(), depth+1)
+	default:
+		return msg
+	}
+}
+
+func describeUnknownProtoFields(msg *waE2E.Message) string {
+	u := unwrapMessage(msg)
+	if u == nil {
+		return ""
+	}
+	var names []string
+	u.ProtoReflect().Range(func(fd protoreflect.FieldDescriptor, _ protoreflect.Value) bool {
+		n := string(fd.Name())
+		// Ignorar metadatos estructurales sin contenido visible (ej. cabecera de álbum o contextInfo solo)
+		if n == "messageContextInfo" || n == "albumMessage" {
+			return true
+		}
+		names = append(names, n)
+		return true
+	})
+	if len(names) == 0 {
+		return ""
+	}
+	sort.Strings(names)
+	return strings.Join(names, ",")
+}
+
+func firstPollCreationMessage(msg *waE2E.Message) *waE2E.PollCreationMessage {
 	if msg == nil {
 		return nil
 	}
 	switch {
-	case msg.GetEphemeralMessage() != nil:
-		return unwrapMessage(msg.GetEphemeralMessage().GetMessage())
-	case msg.GetViewOnceMessage() != nil:
-		return unwrapMessage(msg.GetViewOnceMessage().GetMessage())
-	case msg.GetViewOnceMessageV2() != nil:
-		return unwrapMessage(msg.GetViewOnceMessageV2().GetMessage())
-	case msg.GetDocumentWithCaptionMessage() != nil:
-		return unwrapMessage(msg.GetDocumentWithCaptionMessage().GetMessage())
-	case msg.GetEditedMessage() != nil:
-		return unwrapMessage(msg.GetEditedMessage().GetMessage())
+	case msg.GetPollCreationMessage() != nil:
+		return msg.GetPollCreationMessage()
+	case msg.GetPollCreationMessageV2() != nil:
+		return msg.GetPollCreationMessageV2()
+	case msg.GetPollCreationMessageV3() != nil:
+		return msg.GetPollCreationMessageV3()
+	case msg.GetPollCreationMessageV5() != nil:
+		return msg.GetPollCreationMessageV5()
+	case msg.GetPollCreationMessageV6() != nil:
+		return msg.GetPollCreationMessageV6()
 	default:
-		return msg
+		return nil
 	}
+}
+
+func formatPollCreationText(pm *waE2E.PollCreationMessage) string {
+	if pm == nil {
+		return ""
+	}
+	title := strings.TrimSpace(pm.GetName())
+	var lines []string
+	if title != "" {
+		lines = append(lines, "📊 "+title)
+	}
+	for i, opt := range pm.GetOptions() {
+		if opt == nil {
+			continue
+		}
+		name := strings.TrimSpace(opt.GetOptionName())
+		if name != "" {
+			lines = append(lines, fmt.Sprintf("%d. %s", i+1, name))
+		}
+	}
+	if len(lines) == 0 {
+		return "📊 Encuesta"
+	}
+	return strings.Join(lines, "\n")
+}
+
+func joinNonEmptyLines(parts ...string) string {
+	var out []string
+	for _, p := range parts {
+		if s := strings.TrimSpace(p); s != "" {
+			out = append(out, s)
+		}
+	}
+	return strings.Join(out, "\n")
 }
 
 func fillMediaFields(evt *MessageEvent, url, mimetype, directPath string, mediaKey, fileEnc, fileSha []byte, fileLength uint64, fileName string, width, height, seconds uint32) {
@@ -2709,8 +2852,11 @@ func extractMessageContent(msg *waE2E.Message, evt *MessageEvent) {
 		evt.Type = "image"
 		evt.Body = im.GetCaption()
 		fillMediaFields(evt, im.GetURL(), im.GetMimetype(), im.GetDirectPath(), im.GetMediaKey(), im.GetFileEncSHA256(), im.GetFileSHA256(), im.GetFileLength(), "", im.GetWidth(), im.GetHeight(), 0)
-	case msg.GetVideoMessage() != nil:
+	case msg.GetVideoMessage() != nil || msg.GetPtvMessage() != nil:
 		vm := msg.GetVideoMessage()
+		if vm == nil {
+			vm = msg.GetPtvMessage()
+		}
 		mime := vm.GetMimetype()
 		if vm.GetGifPlayback() || strings.Contains(mime, "webp") {
 			evt.Type = "sticker"
@@ -2743,6 +2889,20 @@ func extractMessageContent(msg *waE2E.Message, evt *MessageEvent) {
 	case msg.GetContactMessage() != nil:
 		evt.Type = "contact"
 		evt.Body = msg.GetContactMessage().GetDisplayName()
+	case msg.GetContactsArrayMessage() != nil:
+		ca := msg.GetContactsArrayMessage()
+		evt.Type = "contact"
+		var names []string
+		for _, c := range ca.GetContacts() {
+			if c != nil && strings.TrimSpace(c.GetDisplayName()) != "" {
+				names = append(names, strings.TrimSpace(c.GetDisplayName()))
+			}
+		}
+		if len(names) > 0 {
+			evt.Body = strings.Join(names, ", ")
+		} else {
+			evt.Body = strings.TrimSpace(ca.GetDisplayName())
+		}
 	case msg.GetLocationMessage() != nil:
 		evt.Type = "location"
 		loc := msg.GetLocationMessage()
@@ -2759,6 +2919,16 @@ func extractMessageContent(msg *waE2E.Message, evt *MessageEvent) {
 		evt.Body = fmt.Sprintf("📍 %.6f, %.6f", evt.Latitude, evt.Longitude)
 		if evt.Address != "" {
 			evt.Body = evt.Address
+		}
+	case msg.GetLiveLocationMessage() != nil:
+		evt.Type = "location"
+		loc := msg.GetLiveLocationMessage()
+		evt.Latitude = loc.GetDegreesLatitude()
+		evt.Longitude = loc.GetDegreesLongitude()
+		evt.Address = strings.TrimSpace(loc.GetCaption())
+		evt.Body = fmt.Sprintf("📍 Ubicación en vivo: %.6f, %.6f", evt.Latitude, evt.Longitude)
+		if evt.Address != "" {
+			evt.Body = "📍 " + evt.Address
 		}
 	case msg.GetReactionMessage() != nil:
 		rm := msg.GetReactionMessage()
@@ -2830,6 +3000,73 @@ func extractMessageContent(msg *waE2E.Message, evt *MessageEvent) {
 		if evt.Body == "" {
 			evt.Body = "button_reply"
 		}
+	case firstPollCreationMessage(msg) != nil:
+		evt.Type = "text"
+		evt.Body = formatPollCreationText(firstPollCreationMessage(msg))
+	case msg.GetEventMessage() != nil:
+		em := msg.GetEventMessage()
+		evt.Type = "text"
+		header := strings.TrimSpace(em.GetName())
+		if header != "" {
+			header = "📅 " + header
+		} else {
+			header = "📅 Evento"
+		}
+		evt.Body = joinNonEmptyLines(header, em.GetDescription(), em.GetJoinLink())
+	case msg.GetButtonsMessage() != nil:
+		bm := msg.GetButtonsMessage()
+		evt.Type = "text"
+		evt.Body = joinNonEmptyLines(bm.GetText(), bm.GetContentText(), bm.GetFooterText())
+	case msg.GetListMessage() != nil:
+		lm := msg.GetListMessage()
+		evt.Type = "text"
+		evt.Body = joinNonEmptyLines(lm.GetTitle(), lm.GetDescription(), lm.GetFooterText())
+	case msg.GetInteractiveMessage() != nil:
+		im := msg.GetInteractiveMessage()
+		evt.Type = "text"
+		var header, body, footer string
+		if h := im.GetHeader(); h != nil {
+			header = joinNonEmptyLines(h.GetTitle(), h.GetSubtitle())
+		}
+		if b := im.GetBody(); b != nil {
+			body = b.GetText()
+		}
+		if f := im.GetFooter(); f != nil {
+			footer = f.GetText()
+		}
+		evt.Body = joinNonEmptyLines(header, body, footer)
+	case msg.GetTemplateMessage() != nil:
+		tm := msg.GetTemplateMessage()
+		if ht := tm.GetHydratedTemplate(); ht != nil {
+			evt.Type = "text"
+			evt.Body = joinNonEmptyLines(ht.GetHydratedTitleText(), ht.GetHydratedContentText(), ht.GetHydratedFooterText())
+		} else if ht := tm.GetHydratedFourRowTemplate(); ht != nil {
+			evt.Type = "text"
+			evt.Body = joinNonEmptyLines(ht.GetHydratedTitleText(), ht.GetHydratedContentText(), ht.GetHydratedFooterText())
+		} else if im := tm.GetInteractiveMessageTemplate(); im != nil {
+			extractMessageContent(&waE2E.Message{InteractiveMessage: im}, evt)
+		}
+	case msg.GetOrderMessage() != nil:
+		om := msg.GetOrderMessage()
+		evt.Type = "text"
+		title := strings.TrimSpace(om.GetOrderTitle())
+		if title == "" {
+			title = fmt.Sprintf("Pedido (%d ítems)", om.GetItemCount())
+		}
+		evt.Body = joinNonEmptyLines("🛒 "+title, om.GetMessage())
+	case msg.GetProductMessage() != nil:
+		pm := msg.GetProductMessage()
+		evt.Type = "text"
+		var prodTitle, prodDesc string
+		if p := pm.GetProduct(); p != nil {
+			prodTitle = p.GetTitle()
+			prodDesc = p.GetDescription()
+		}
+		evt.Body = joinNonEmptyLines(prodTitle, pm.GetBody(), prodDesc, pm.GetFooter())
+	case msg.GetGroupInviteMessage() != nil:
+		gi := msg.GetGroupInviteMessage()
+		evt.Type = "text"
+		evt.Body = joinNonEmptyLines("👥 Invitación a grupo: "+strings.TrimSpace(gi.GetGroupName()), gi.GetCaption())
 	}
 }
 
@@ -2919,15 +3156,46 @@ func (s *AgentSession) handleUndecryptableMessage(evt *events.UndecryptableMessa
 	}
 	firstLog := s.rememberUndecryptable(evt.Info.ID)
 	if firstLog {
-		fmt.Printf("[UNDECRYPTABLE][%s] id=%s from=%s chat=%s pn=%s lid=%s unavailable=%v type=%q\n",
+		s.mu.Lock()
+		s.undecryptableCount++
+		s.mu.Unlock()
+		fmt.Printf("[UNDECRYPTABLE][%s] id=%s from=%s chat=%s pn=%s lid=%s unavailable=%v type=%q failMode=%q\n",
 			s.AgentCode, evt.Info.ID, evt.Info.Sender, chatJID, senderPN, senderLID,
-			evt.IsUnavailable, evt.UnavailableType)
+			evt.IsUnavailable, evt.UnavailableType, evt.DecryptFailMode)
+
+		// Cuando WhatsApp entrega un placeholder (IsUnavailable=true, no view_once),
+		// el remitente no cifró el mensaje para este dispositivo vinculado.
+		// Pedimos al teléfono principal (PDO PlaceholderMessageResend) que reenvíe la copia;
+		// cuando responda, whatsmeow emitirá el *events.Message normal automáticamente.
+		if evt.IsUnavailable && evt.UnavailableType != events.UnavailableTypeViewOnce && evt.Info.ID != "" {
+			s.requestUnavailableMessageResend(evt.Info)
+		}
 	} else {
 		logVerbose("[UNDECRYPTABLE-RETRY][%s] id=%s pn=%s\n", s.AgentCode, evt.Info.ID, senderPN)
 	}
+}
 
-	// whatsmeow ya envía retry receipts. No reenviar al dashboard.
-	return
+func (s *AgentSession) requestUnavailableMessageResend(info types.MessageInfo) {
+	client, connected := s.Client()
+	if !connected || client == nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		req := client.BuildUnavailableMessageRequest(info.Chat, info.Sender, info.ID)
+		resp, err := client.SendPeerMessage(ctx, req)
+		if err != nil {
+			fmt.Printf("[UNDECRYPTABLE-PDO][%s] id=%s error pidiendo reenvío al celular principal: %v\n",
+				s.AgentCode, info.ID, err)
+			return
+		}
+		s.mu.Lock()
+		s.pdoRequestsSent++
+		s.mu.Unlock()
+		fmt.Printf("[UNDECRYPTABLE-PDO][%s] id=%s solicitado reenvío al celular principal (req_id=%s)\n",
+			s.AgentCode, info.ID, resp.ID)
+	}()
 }
 
 func (s *AgentSession) handleReactionMessage(info types.MessageInfo, rm *waE2E.ReactionMessage) {
